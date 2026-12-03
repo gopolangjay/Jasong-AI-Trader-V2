@@ -20,13 +20,33 @@ PRICE_SOURCES = {
 CAPITAL_TYPES = {"DEPO", "WITH", "DEPOSIT", "WITHDRAWAL", "TRANSFER", "TRANSFER_IN", "TRANSFER_OUT"}
 FEE_TYPES = {"FUND", "FUNDING", "FINANCING", "INTEREST", "COMMISSION", "COMM", "CHARGE", "CHARGES", "CHRG", "FEE", "FEES"}
 INCOME_TYPES = {"DIV", "DIVIDEND", "DIVIDENDS", "REBATE", "ADJUSTMENT"}
+FUNDING_DESCRIPTION = re.compile(r"\b(?:interest|financing|funding|commission|(?:admin|administration) fee)\b", re.I)
+SYMBOLS = {"USD": ("US$", "$"), "GBP": ("£",), "EUR": ("€",), "ZAR": ("R",),
+           "AUD": ("A$", "$"), "CAD": ("C$", "$"), "NZD": ("NZ$", "$"),
+           "HKD": ("HK$", "$"), "SGD": ("S$", "$"), "JPY": ("¥",), "CNY": ("¥",)}
 
 
-def amount(value):
+def cash_currency(value, account_currency=None):
+    if isinstance(value, str) and re.fullmatch(r"[A-Z]{3}", value):
+        return value
+    # A bare dollar/yen sign is ambiguous; resolve only against the broker's
+    # selected account currency, never by assuming that all symbols mean USD.
+    if account_currency in SYMBOLS and value in SYMBOLS[account_currency]:
+        return account_currency
+    if value in {"£", "€"}:
+        return {"£": "GBP", "€": "EUR"}[value]
+    raise ValueError("TRANSACTION_CURRENCY_UNAVAILABLE")
+
+
+def amount(value, currency=None):
     if isinstance(value, bool) or value is None:
         raise ValueError("CASH_AMOUNT_UNAVAILABLE")
     # IG formats monetary strings with grouping and an optional ISO currency.
     text = str(value).strip()
+    for symbol in SYMBOLS.get(currency, ()):
+        if symbol in text:
+            text = text.replace(symbol, "", 1)
+            break
     text = re.sub(r"^[A-Z]{3}\s+|\s+[A-Z]{3}$", "", text)
     if text.startswith("(") and text.endswith(")"):
         text = "-" + text[1:-1]
@@ -56,7 +76,7 @@ def transaction_time(row):
         raise ValueError("TRANSACTION_UTC_TIME_UNAVAILABLE") from None
 
 
-def cash_summary(rows, *, start, end):
+def cash_summary(rows, *, start, end, account_currency=None):
     totals = defaultdict(lambda: {"settled_deal_pnl": Decimal(0), "broker_fees_and_funding": Decimal(0),
                                   "other_broker_cash": Decimal(0)})
     seen, unknown, ignored, matched = set(), [], 0, 0
@@ -70,16 +90,15 @@ def cash_summary(rows, *, start, end):
             if not start <= at <= end:
                 continue
             kind = str(row.get("transactionType") or "").upper().strip()
-            if kind in CAPITAL_TYPES:
+            funding = bool(FUNDING_DESCRIPTION.search(str(row.get("instrumentName") or "")))
+            if kind in CAPITAL_TYPES and not funding and row.get("cashTransaction") is True:
                 ignored += 1
                 continue
-            currency = row.get("currency")
-            if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
-                raise ValueError("TRANSACTION_CURRENCY_UNAVAILABLE")
-            cash = amount(row.get("profitAndLoss"))
+            currency = cash_currency(row.get("currency"), account_currency)
+            cash = amount(row.get("profitAndLoss"), currency)
             if kind == "DEAL":
                 column = "settled_deal_pnl"
-            elif kind in FEE_TYPES:
+            elif kind in FEE_TYPES or funding:
                 column = "broker_fees_and_funding"
             elif kind in INCOME_TYPES:
                 column = "other_broker_cash"
@@ -135,7 +154,8 @@ def estimated_operating_costs(start, end, *, api_usage=None, config=None):
 
 def realised_profit_report(ledger, *, start, now, api_usage=None, config=None):
     through = min(now, float(ledger.get("through") or start))
-    cash = cash_summary(ledger.get("transactions", []), start=start, end=through)
+    cash = cash_summary(ledger.get("transactions", []), start=start, end=through,
+                        account_currency=ledger.get("account_currency"))
     costs = estimated_operating_costs(start, through, api_usage=api_usage, config=config)
     complete = (ledger.get("complete") is True and ledger.get("start", now) <= start
                 and cash["unclassified_transactions"] == 0 and 0 <= now-through <= 600)

@@ -18,7 +18,7 @@ from ig_demo_broker import IGDemoBroker, IGDemoError
 from openai_analyst import OpenAIAnalyst, AnalystUnavailable
 from openai_integration import OpenAIExecutionEngine, OpenAIStrategyEngine
 from position_management import executable_quote, protection_reason
-from realised_profit import cash_summary, realised_profit_report, estimated_operating_costs
+from realised_profit import cash_summary, realised_profit_report, estimated_operating_costs, cash_currency
 
 NOW = 1796322600.0
 
@@ -160,11 +160,20 @@ def test_protection_rechecks_quote_at_submission_and_stops_when_price_reverses(e
 def test_durable_close_reservation_blocks_new_context_after_crash_before_row_update(execution):
     execution._reconcile()
     row = execution._state["positions"][0]
+    row.update(close_state="PENDING_OR_DEFERRED", close_result={"closeDeferred": True})
     execution._durable_submission("CLOSE:crashed:"+position_key(row["deal_id"]), "CLOSE", position_key(row["deal_id"]),
                                  {"deal_id": row["deal_id"]})
     result = execution._submit_managed_close(row, context_id="new", reason="Close because support broke.", source="TEST")
     assert result["outcome"] == "AWAITING_BROKER_CONFIRMATION"
     execution.broker.close_position.assert_not_called()
+
+
+def test_unresolved_close_reservation_survives_daily_journal_cleanup(execution):
+    execution._state["ai_decision_submissions"] = {"old-close": {
+        "action": "CLOSE", "state": "SUBMITTING", "at": NOW-2*86400}}
+    with patch("ai_demo_execution.time.time", return_value=NOW):
+        execution._durable_submission("new", "OPEN", "EURUSD")
+    assert execution._state["ai_decision_submissions"]["old-close"]["state"] == "SUBMITTING"
 
 
 def test_position_review_does_not_wait_for_scanner_or_fetch_market_frames(tmp_path):
@@ -182,6 +191,7 @@ def test_position_review_does_not_wait_for_scanner_or_fetch_market_frames(tmp_pa
 
 def transaction(kind, cash, *, currency="USD", reference="A", offset=0):
     return {"transactionType": kind, "profitAndLoss": cash, "currency": currency, "reference": reference,
+            "cashTransaction": kind in {"DEPO", "WITH"},
             "dateUtc": pd.Timestamp(NOW+offset, unit="s", tz="UTC").isoformat()}
 
 
@@ -213,6 +223,26 @@ def test_token_cost_and_historical_estimate_do_not_overlap():
     assert costs["openai"] == pytest.approx(2+.75+4.5)
 
 
+def test_live_ig_currency_symbols_and_funding_debits_and_credits_are_accounted_for():
+    rows = [transaction("DEAL", "$-280.15", currency="$"),
+            {**transaction("WITH", "$-8.30", currency="$"), "cashTransaction": False,
+             "instrumentName": "Daily Admin Fee - FX Interest for 1 day USD/JPY converted at 0.0063"},
+            {**transaction("DEPO", "$66.40", currency="$"), "cashTransaction": False,
+             "instrumentName": "Daily Financing Adjustment - FX Interest for 3 day USD/JPY converted at 0.0062"},
+            transaction("DEPO", "$5000", currency="$")]
+    cash = cash_summary(rows, start=NOW-100, end=NOW, account_currency="USD")
+    assert cash["unclassified_transactions"] == 0
+    assert cash["capital_flows_excluded"] == 1
+    assert cash["by_currency"]["USD"]["broker_fees_and_funding"] == pytest.approx(58.10)
+    assert cash["by_currency"]["USD"]["broker_net_realised"] == pytest.approx(-222.05)
+    with pytest.raises(ValueError, match="CURRENCY_UNAVAILABLE"):
+        cash_currency("$")
+    assert cash_currency("$", "CAD") == "CAD"
+    unknown = cash_summary([{**rows[1], "instrumentName": "Unclassified adjustment"}],
+                          start=NOW-100, end=NOW, account_currency="USD")
+    assert unknown["unclassified_transactions"] == 1
+
+
 def test_ig_history_paginates_and_rejects_truncated_or_unverified_totals():
     broker = IGDemoBroker()
     broker._request = Mock(side_effect=[{"transactions": [transaction("DEAL", "5")], "metadata": {"pageData": {"pageNumber": 1, "totalPages": 2}}},
@@ -241,3 +271,14 @@ def test_openai_429_classification_cooldown_survives_restart_without_exposing_er
         restarted._transport.assert_not_called()
         assert secret not in json.dumps(restarted.status())
         assert secret not in Path(path).read_text()
+
+
+def test_billing_not_active_is_not_misreported_as_a_transient_rate_limit(tmp_path):
+    with patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-test"}):
+        analyst = OpenAIAnalyst(state_path=str(tmp_path/"billing.json"), clock=lambda: NOW, discretionary=True)
+        body = json.dumps({"error": {"code": "billing_not_active", "type": "billing_not_active"}}).encode()
+        with patch("openai_analyst.urlrequest.urlopen", side_effect=HTTPError("https://api.openai.com", 429, "billing", {}, BytesIO(body))):
+            with pytest.raises(AnalystUnavailable, match="BILLING_NOT_ACTIVE"):
+                analyst.analyse([], as_of="now", positions=[{"position_key": "A"}], review_only=True)
+        assert analyst.status()["failure_class"] == "BILLING_NOT_ACTIVE"
+        assert analyst.status()["next_request_at"] == NOW+900

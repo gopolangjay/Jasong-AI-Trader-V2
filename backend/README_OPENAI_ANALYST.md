@@ -77,6 +77,8 @@ up to eight remaining requests are reserved for exits while owned positions
 exist. Monitoring and price protection continue after the model budget is used.
 Provider failures have a persisted cooldown: quota/credit exhaustion is kept
 distinct from transient rate limiting and unknown HTTP 429 responses.
+Inactive billing is retried after a 15-minute cooldown, allowing analysis to
+recover after billing is activated without restarting the service.
 API availability requires a recent successful validated response, not merely
 an old response ID. API usage is charged separately from ChatGPT chat usage.
 
@@ -87,7 +89,12 @@ settlements of positions carried from the previous strategy. The account scope
 is explicit and does not attribute all account cash to guarded entries.
 Every IG transaction-history page must be retrieved before a total is complete.
 Transactions are deduplicated and re-read with a two-day overlap for late charges.
-Deposits/withdrawals/transfers are excluded. Settled deal amounts, financing,
+Verified capital deposits/withdrawals/transfers are excluded. IG also labels
+financing debits/credits `WITH`/`DEPO`: these are included using their explicit
+interest/financing/admin-fee descriptions, rather than excluded as capital.
+Currency symbols and prefixed amounts are resolved against the selected account's
+broker-verified ISO currency; ambiguous symbols are not assumed to be USD.
+Settled deal amounts, financing,
 commissions and other recognised cash charges are summed in their own currencies.
 Spread is already in broker deal amounts and is not deducted a second time.
 Unclassified transactions, missing amounts/currencies, stale/incomplete history

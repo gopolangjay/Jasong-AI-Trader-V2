@@ -64,6 +64,12 @@ def protection_reason(position, broker_row, now):
 
 class IndependentPositionManagement:
     def _init_position_management(self):
+        verified = {row.get("position_key") for row in self._state.get("position_decision_audit", [])
+                    if row.get("outcome") == "CLOSED_VERIFIED"}
+        previous = [(self._state.get("position_management") or {}).get("last_started_at") or time.time()]
+        previous += [row["closed_at"] for row in self._state.get("positions", []) if row.get("deal_id")
+                     and row.get("closed_at") and position_key(row["deal_id"]) in verified]
+        self._state.setdefault("position_management_started_at", min(previous))
         self._management_lock = threading.Lock()
         self._manager_thread = None
         self._broker_snapshot = None
@@ -105,7 +111,8 @@ class IndependentPositionManagement:
             ledger = self._state.get("broker_cash_ledger", {})
             references = {row["deal_id"], row.get("deal_reference")}-{None, ""}
             matched_cash = [item for item in ledger.get("transactions", []) if item.get("reference") in references]
-            known_costs = cash_summary(matched_cash, start=ledger.get("start", 0), end=time.time())
+            known_costs = cash_summary(matched_cash, start=ledger.get("start", 0), end=time.time(),
+                                      account_currency=ledger.get("account_currency"))
             result.append({**({k: v for k, v in local.items() if k != "deal_id"} if local else {
                 "position_key": position_key(row["deal_id"]), "symbol": _market_symbol(row),
                 "direction": row["direction"], "entry_price": _number(row.get("level")),
@@ -133,12 +140,12 @@ class IndependentPositionManagement:
             return {**outcome, "outcome": "IG_DEMO_REQUIRED"}
         # A new model response must not duplicate an order awaiting broker settlement.
         pending = row.get("close_state") in {"SUBMITTING", "CLOSE_PENDING", "SUBMISSION_UNCERTAIN", "PENDING_CONFIRMATION"}
+        if row.get("close_state") == "PENDING_OR_DEFERRED":
+            pending = not (row.get("close_result") or {}).get("closeDeferred")
         pending = pending or any(s.get("action") == "CLOSE" and
             (s.get("deal_id") == row["deal_id"] or s.get("target") == outcome["position_key"]) and
             s.get("state") in {"SUBMITTING", "CLOSE_PENDING", "SUBMISSION_UNCERTAIN", "PENDING_CONFIRMATION"}
             for s in self._state.get("ai_decision_submissions", {}).values())
-        if row.get("close_state") == "PENDING_OR_DEFERRED":
-            pending = not (row.get("close_result") or {}).get("closeDeferred")
         if pending:
             return {**outcome, "outcome": "AWAITING_BROKER_CONFIRMATION"}
         if self._close_slots == 0:
@@ -243,6 +250,18 @@ class IndependentPositionManagement:
         start = self._state["entry_trial_started_at"]
         now = time.time()
         ledger = self._state.setdefault("broker_cash_ledger", {"transactions": [], "start": start})
+        if not ledger.get("account_currency"):
+            try:
+                account_id = self.broker.status().get("account_id")
+                accounts = self.broker.accounts().get("accounts", [])
+                selected = next(row for row in accounts if account_id and row.get("accountId") == account_id)
+                currency = selected.get("currency")
+                if isinstance(currency, str) and len(currency) == 3 and currency.isupper():
+                    ledger["account_currency"] = currency
+            except Exception:
+                # ISO-labelled history still works. Symbol-labelled cash remains
+                # incomplete until its account currency is broker-verified.
+                pass
         try:
             # Re-read two days to capture delayed charges without double counting.
             since = max(start, float(ledger.get("through") or start)-172800)
@@ -319,7 +338,9 @@ class IndependentPositionManagement:
                       independent_of_market_scan=True, market_scan_interval_seconds=900,
                       max_close_submissions_per_cycle=6,
                       protection_policy="ORIGINAL_MODEL_LEVELS_AND_35_PERCENT_PROFIT_GIVEBACK_AFTER_1R",
-                      verified_close_count=sum(r.get("close_state") == "CLOSED_VERIFIED" for r in self._state.get("positions", [])),
+                      verified_close_count=sum(r.get("close_state") == "CLOSED_VERIFIED" and
+                          (r.get("closed_at") or 0) >= self._state.get("position_management_started_at", time.time())
+                          for r in self._state.get("positions", [])),
                       live_money_execution=False)
         return status
 
