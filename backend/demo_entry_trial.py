@@ -8,7 +8,7 @@ import math
 import re
 from zoneinfo import ZoneInfo
 
-from openai_policy import GUARDED_DEMO_POLICY
+from openai_policy import GUARDED_DEMO_POLICY, MINIMUM_ENTRY_REWARD_RISK
 from runtime_version import VERSION
 
 TRIAL_ID = "IG_DEMO_ENTRY_TRIAL_V1"
@@ -33,6 +33,16 @@ def _number(value):
         return number if math.isfinite(number) else None
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def reward_risk(side, entry, stop, target):
+    values = [_number(value) for value in (entry, stop, target)]
+    if side not in {"BUY", "SELL"} or any(value is None or value <= 0 for value in values):
+        return None
+    entry, stop, target = values
+    sign = 1 if side == "BUY" else -1
+    risk, reward = sign * (entry-stop), sign * (target-entry)
+    return reward/risk if risk > 0 and reward > 0 else None
 
 
 def _yen_direction(symbol, side):
@@ -153,6 +163,11 @@ def evaluate_entry(candidate, quote, open_positions, *, now=None):
     reward = target - entry if side == "BUY" else entry - target
     if reward <= offer - bid:
         return {**result, "reason": "TARGET_MOVE_TOO_SMALL_AFTER_SPREAD"}
+    ratio = reward_risk(side, entry, stop, target)
+    result.update(reward_risk=ratio, minimum_reward_risk=MINIMUM_ENTRY_REWARD_RISK,
+                  stop_price=stop, target_price=target)
+    if ratio is None or ratio + 1e-10 < MINIMUM_ENTRY_REWARD_RISK:
+        return {**result, "reason": "ENTRY_REWARD_RISK_BELOW_MINIMUM"}
 
     if issue := entry_exposure_issue(candidate, open_positions):
         return {**result, "reason": issue}

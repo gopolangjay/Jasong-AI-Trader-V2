@@ -11,10 +11,10 @@ import uuid
 
 import pandas as pd
 
-from demo_entry_trial import QUOTE_MAX_AGE, entry_action_issue, entry_exposure_issue, evaluate_entry
+from demo_entry_trial import QUOTE_MAX_AGE, entry_action_issue, entry_exposure_issue, evaluate_entry, reward_risk
 from ig_demo_broker import IGDemoOrderRejected
 from openai_analyst import close_reason_issue
-from openai_policy import GUARDED_DEMO_POLICY
+from openai_policy import GUARDED_DEMO_POLICY, MINIMUM_ENTRY_REWARD_RISK
 from runtime_version import VERSION
 
 
@@ -120,6 +120,11 @@ class GuardedDemoMixin:
             return False, "UNKNOWN_AI_STRATEGY_OR_MARKET"
         if row.get("version") != VERSION:
             return False, "ENTRY_VERSION_MISMATCH"
+        if any(item.get("requires_native_protection") and (
+            (item.get("native_protection") or {}).get("verified") is not True
+            or item.get("protection_failure_exit")
+        ) for item in self._open_positions()):
+            return False, "UNVERIFIED_ENTRY_PROTECTION_BLOCKS_NEW_ORDERS"
         started = self._state.get("fresh_trial_started_at")
         if started is not None and row.get("trial_started_at") != started:
             return False, "DECISION_PRECEDES_CURRENT_TRIAL"
@@ -155,6 +160,54 @@ class GuardedDemoMixin:
         self._state["last_guarded_entry_check"] = {"at": time.time(), **finding}
         self._journal("GUARDED_ENTRY_CHECK", **finding)
 
+    def _verify_entry_protection(self, row, *, broker_rows=None):
+        """Read IG-held levels and the actual fill; close a failed protected entry."""
+        if not row.get("requires_native_protection") or row.get("status") != "OPEN":
+            return None
+        finding = {"checked_at": time.time(), "verified": False,
+                   "minimum_reward_risk": MINIMUM_ENTRY_REWARD_RISK}
+        try:
+            rows = self._guarded_broker_rows() if broker_rows is None else broker_rows
+            actual = next((item for item in rows if item["deal_id"] == row["deal_id"]), None)
+            if actual is None:
+                # An attached native order can close before this read. Only a
+                # complete strict snapshot establishes absence; do not submit again.
+                row.update(status="CLOSED_RECONCILED", closed_at=time.time(),
+                           close_state="CLOSED_VERIFIED_BY_RECONCILIATION")
+                self._state["closes"] = int(self._state.get("closes") or 0)+1
+                self._journal("CLOSE_RECONCILED", deal_id=row["deal_id"], source="ENTRY_PROTECTION_CHECK")
+                return None
+            row["broker"] = dict(actual)
+            stop, target = _number(actual.get("stop_level")), _number(actual.get("limit_level"))
+            planned_stop, planned_target = _number(row.get("model_stop_price")), _number(row.get("model_target_price"))
+            ratio = reward_risk(actual.get("direction"), actual.get("level"), stop, target)
+            finding.update(stop_level=stop, limit_level=target, actual_fill=_number(actual.get("level")),
+                           reward_risk=ratio)
+            matching = (actual.get("epic") == row.get("epic") and actual.get("direction") == row.get("direction")
+                        and stop is not None and target is not None and planned_stop is not None and planned_target is not None
+                        and math.isclose(stop, planned_stop, rel_tol=1e-10, abs_tol=1e-10)
+                        and math.isclose(target, planned_target, rel_tol=1e-10, abs_tol=1e-10))
+            finding["reason"] = ("BROKER_PROTECTION_MISSING_OR_CHANGED" if not matching else
+                                 "FILL_REWARD_RISK_BELOW_MINIMUM" if ratio is None or ratio+1e-10 < MINIMUM_ENTRY_REWARD_RISK
+                                 else "BROKER_PROTECTION_VERIFIED")
+            finding["verified"] = finding["reason"] == "BROKER_PROTECTION_VERIFIED"
+        except Exception:
+            finding["reason"] = "BROKER_PROTECTION_UNVERIFIED"
+        row["native_protection"] = finding
+        if finding["verified"] and not row.get("protection_failure_exit"):
+            row.update(protective_stop_price=finding["stop_level"], take_profit_target_price=finding["limit_level"])
+            return None
+        # Preserve the first failure through pending confirmation and restarts.
+        row.setdefault("protection_failure_exit", finding["reason"])
+        self._persist()
+        outcome = self._submit_managed_close(row,
+            context_id=f"entry-protection-{int(time.time()//300)}-{position_key(row['deal_id'])}",
+            reason="Close because entry protection failed: "+row["protection_failure_exit"]+".",
+            source="ENTRY_PROTECTION_FAILURE")
+        self._record_managed_decision(outcome)
+        self._persist()
+        return outcome
+
     def _guarded_open(self, candidate):
         allowed, reason = self._guarded_may_open(candidate)
         if not allowed:
@@ -177,6 +230,7 @@ class GuardedDemoMixin:
                         "model_stop_price": candidate.get("model_stop_price"),
                         "model_target_price": candidate.get("model_target_price"),
                         "model_holding_minutes": candidate.get("model_holding_minutes"),
+                        "requires_native_protection": True,
                         "openai_analysis": candidate.get("openai_analysis") or {}}
             open_positions = self._guarded_broker_rows()
             exposure_observed_at = time.time()
@@ -209,6 +263,8 @@ class GuardedDemoMixin:
 
             result = self.broker.open_epic_position(
                 epic=candidate["ig_epic"], direction=candidate["direction"], size=size,
+                stop_level=candidate.get("model_stop_price"), limit_level=candidate.get("model_target_price"),
+                max_spread_bps=candidate.get("spread_gate_bps"),
                 deal_reference=reference, entry_guard=authorize,
             ) or {}
             deal_id = result.get("dealId")
@@ -229,6 +285,7 @@ class GuardedDemoMixin:
                 "model_stop_price": candidate.get("model_stop_price"),
                 "model_target_price": candidate.get("model_target_price"),
                 "model_holding_minutes": candidate.get("model_holding_minutes"),
+                "requires_native_protection": True,
                 "openai_analysis": candidate.get("openai_analysis") or {},
                 "entry_trial": approval,
                 "broker_open_result": result, "live_money_execution": False,
@@ -239,6 +296,8 @@ class GuardedDemoMixin:
             self._state["last_order_error"] = None
             self._journal("AI_DEMO_OPEN_CONFIRMED", symbol=candidate["symbol"], deal_id=deal_id,
                           setup_id=candidate["setup_id"])
+            self._persist()
+            self._verify_entry_protection(position)
             self._persist()
             return True
         except GuardedEntryBlocked as exc:
@@ -267,7 +326,8 @@ class GuardedDemoMixin:
                 continue
             tracked = {k:submission.get(k) for k in ["deal_reference", "symbol", "category", "epic",
                                                     "direction", "setup_id", "strategy_id", "entry_trial",
-                                                    "model_stop_price", "model_target_price", "model_holding_minutes"]}
+                                                    "model_stop_price", "model_target_price", "model_holding_minutes",
+                                                    "requires_native_protection"]}
             tracked.update(track="CATEGORY", deal_id=row["deal_id"], size=row.get("size"),
                            entry_level=row.get("level"), opened_at=submission["at"], status="OPEN", due_at=None,
                            broker=dict(row), last_seen_at=time.time(),
@@ -297,6 +357,8 @@ class GuardedDemoMixin:
                 if not demo_only(self.broker):
                     raise RuntimeError("IG_DEMO_REQUIRED")
                 self._reconcile()
+                for position in list(self._open_positions()):
+                    self._verify_entry_protection(position, broker_rows=self._broker_snapshot)
                 if not getattr(getattr(self, "analysis_engine", None), "independent_position_management", False):
                     self._discretionary_closes()
             rankings = self.ranking_source() or {} if self.enabled and self.broker.configured() else {}

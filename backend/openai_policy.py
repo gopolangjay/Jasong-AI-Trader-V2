@@ -4,6 +4,7 @@ import os
 STRATEGY_ID = "OPENAI_MARKET_ANALYST_V1"
 STRATEGY_NAME = "OpenAI Market Analyst"
 GUARDED_DEMO_POLICY = "AI_GUARDED_DEMO"
+MINIMUM_ENTRY_REWARD_RISK = 1.5
 
 
 def enabled() -> bool:
@@ -21,7 +22,8 @@ def policy_status(discretionary: bool | None = None) -> dict:
     discretionary = discretionary_enabled() if discretionary is None else discretionary
     controls = (["IG_DEMO_ONLY", "VALID_CLOSED_CANDLES", "FRESH_MODEL_DECISION",
                  "EXPLICIT_ENTER_NOW", "COMPLETED_M15_TRIGGER", "FRESH_IG_QUOTE_AND_SPREAD",
-                 "STOP_TARGET_GEOMETRY", "ONE_OPEN_PER_MARKET", "ONE_PER_YEN_DIRECTION",
+                 "STOP_TARGET_GEOMETRY", "MINIMUM_1_5_REWARD_RISK", "BROKER_ATTACHED_STOP_AND_TARGET",
+                 "POST_FILL_PROTECTION_VERIFICATION", "ONE_OPEN_PER_MARKET", "ONE_PER_YEN_DIRECTION",
                  "EXACT_INSTRUMENT", "ONE_SUBMISSION_PER_DECISION", "OWNED_POSITION_CLOSES",
                  "EXPLICIT_CLOSE_ACTION", "CONSISTENT_CLOSE_REASON"]
                 if discretionary else ["IG_DEMO_ONLY", "VALID_CLOSED_CANDLES", "FRESH_DECISION_AND_QUOTE",
@@ -30,20 +32,23 @@ def policy_status(discretionary: bool | None = None) -> dict:
     return {
         "version": VERSION, "strategy_ids": [STRATEGY_ID], "analysis_mode": "OPENAI",
         "decision_authority": "OPENAI_RESPONSES_STRUCTURED_ANALYSIS",
-        "entry_policy": ("ENTER_NOW requires a confirmed M15 trigger, fresh IG quote and available exposure"
+        "entry_policy": ("ENTER_NOW requires closed M15 confirmation, fresh IG quote, reward/risk >= 1.5 and verified broker protection"
                          if discretionary else "AI selects BUY, SELL or WAIT from completed price evidence"),
         "execution_policy": GUARDED_DEMO_POLICY if discretionary else "PROTECTED_DEMO",
-        "exit_policy": "INDEPENDENT_POSITION_REVIEW_AND_ORIGINAL_MODEL_PROFIT_PROTECTION" if discretionary else "ATTACHED_PROTECTION_AND_HORIZON",
+        "exit_policy": "BROKER_STOP_TARGET_AND_INDEPENDENT_POSITION_REVIEW" if discretionary else "ATTACHED_PROTECTION_AND_HORIZON",
         "fixed_strategy_filters_removed": ["EMA_CROSS", "ADX_REGIME", "RSI_DIVERGENCE",
                                            "ML_CONFIDENCE_FLOORS", "FAST_SCORE", "GEOGRAPHIC_SESSION",
-                                           "FORWARD_PRIME", "FIXED_MINIMUM_REWARD_RISK"],
+                                           "FORWARD_PRIME"],
         "execution_controls": controls,
         "application_risk_caps_enabled": not discretionary,
-        "mandatory_attached_protection": not discretionary,
+        "mandatory_attached_protection": True,
+        "minimum_entry_reward_risk": MINIMUM_ENTRY_REWARD_RISK if discretionary else None,
+        "reward_risk_basis": "EXECUTABLE_ENTRY_AND_ACTUAL_FILL_INCLUDING_SPREAD",
+        "stop_execution": "IG_HELD_NON_GUARANTEED_STOP_SLIPPAGE_POSSIBLE",
         "guarded_entry_preflight": discretionary,
         "max_positions_per_market": 1 if discretionary else None,
         "max_positions_per_yen_direction": 1 if discretionary else None,
-        "application_quote_spread_dealing_distance_veto": not discretionary,
+        "application_quote_spread_dealing_distance_veto": True,
         "broker_rules": "IG_ENFORCED_MARKET_MARGIN_AND_ORDER_RULES_STILL_APPLY",
         "maximum_proposals_per_analysis": 3, "confidence_basis": "NO_WIN_PROBABILITY_CLAIM",
         "bitcoin_policy": "AI may propose Bitcoin whenever IG is tradeable; no weekday veto",

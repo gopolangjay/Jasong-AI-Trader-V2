@@ -330,6 +330,10 @@ class IGDemoBroker:
                 endpoint == "/positions/otc" and entry_preflight is None
             ):
                 raise IGDemoError("IG_DEMO_GUARDED_ENTRY_REQUIRED")
+            if endpoint == "/positions/otc" and any(
+                (payload or {}).get(field) is None for field in ("stopLevel", "limitLevel")
+            ):
+                raise IGDemoError("IG_DEMO_ATTACHED_PROTECTION_REQUIRED")
         if authenticated and self._session is None:
             self.connect()
 
@@ -1140,6 +1144,8 @@ class IGDemoBroker:
         """Open an IG DEMO position on an already-resolved EPIC."""
         if self.guarded_entries_only and entry_guard is None:
             raise IGDemoError("IG_DEMO_GUARDED_ENTRY_REQUIRED")
+        if self.guarded_entries_only and (stop_level is None or limit_level is None):
+            raise IGDemoError("IG_DEMO_ATTACHED_PROTECTION_REQUIRED")
         direction = str(direction or "").upper().strip()
         if direction not in {"BUY", "SELL"}:
             raise IGDemoError("Direction must be BUY or SELL")
