@@ -6,6 +6,12 @@ IG DEMO, and live-money execution is unavailable.
 
 ## Guarded DEMO policy
 
+Guarded entries and position reviews use a versioned educational checklist from
+reviewed Murphy, Grimes, Elder and Tharp publisher/author materials, including
+a Van Tharp Institute YouTube transcript. See [ANALYSIS_READING.md](ANALYSIS_READING.md)
+for the sources, coverage limits and trial-review method. This is request-time
+guidance, not model training or evidence that the trial has a profitable edge.
+
 `JASONG_ANALYSIS_MODE=OPENAI` and `JASONG_DEMO_EXECUTION_POLICY=GUARDED` are
 the defaults. The existing `DISCRETIONARY` setting selects this same policy.
 The model analyses completed M15/H1/H4 candles for 28 liquid FX pairs, Gold and
