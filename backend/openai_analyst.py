@@ -264,7 +264,7 @@ class OpenAIAnalyst:
                         provider_code = "insufficient_quota"
                     elif provider_code == "rate_limit_error" or "rate limit" in message:
                         provider_code = "rate_limit_exceeded"
-                if provider_code in {"invalid_api_key", "model_not_found", "insufficient_quota", "rate_limit_exceeded",
+                if provider_code in {"invalid_api_key", "model_not_found", "insufficient_quota", "billing_not_active", "billing_hard_limit_reached", "rate_limit_exceeded",
                                      "invalid_request_error", "unsupported_parameter", "invalid_json_schema", "context_length_exceeded"}:
                     detail = "_" + provider_code.upper()
             except Exception:
@@ -300,7 +300,7 @@ class OpenAIAnalyst:
             if code.startswith(("OPENAI_HTTP_", "OPENAI_TRANSPORT_ERROR")):
                 self._failures += 1
                 delay = min(3600, 60 * 2**min(self._failures-1, 6))
-                if "INSUFFICIENT_QUOTA" in code or "HTTP_401" in code:
+                if "INSUFFICIENT_QUOTA" in code or "BILLING_" in code or "HTTP_401" in code:
                     delay = 21600
                 elif code == "OPENAI_HTTP_429":
                     delay = max(delay, 900)
@@ -441,7 +441,8 @@ class OpenAIAnalyst:
                     "api_available": age is not None and 0 <= age <= 1200 and self._last_error is None,
                     "last_success_age_seconds": age, "last_attempt_at": self._last_attempt,
                     "next_request_at": self._next_request_at, "consecutive_failures": self._failures,
-                    "failure_class": ("QUOTA_OR_CREDITS" if "INSUFFICIENT_QUOTA" in (self._last_error or "")
+                    "failure_class": ("BILLING_NOT_ACTIVE" if "BILLING_NOT_ACTIVE" in (self._last_error or "")
+                                      else "QUOTA_OR_CREDITS" if any(code in (self._last_error or "") for code in ("INSUFFICIENT_QUOTA", "BILLING_HARD_LIMIT_REACHED"))
                                       else "RATE_LIMIT" if "RATE_LIMIT" in (self._last_error or "")
                                       else "HTTP_429_UNCLASSIFIED" if self._last_error == "OPENAI_HTTP_429" else self._last_error),
                     "last_response_id": self._last_response_id, "latest_proposals": list(self._last_proposals),

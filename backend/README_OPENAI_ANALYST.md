@@ -87,7 +87,12 @@ settlements of positions carried from the previous strategy. The account scope
 is explicit and does not attribute all account cash to guarded entries.
 Every IG transaction-history page must be retrieved before a total is complete.
 Transactions are deduplicated and re-read with a two-day overlap for late charges.
-Deposits/withdrawals/transfers are excluded. Settled deal amounts, financing,
+Verified capital deposits/withdrawals/transfers are excluded. IG also labels
+financing debits/credits `WITH`/`DEPO`: these are included using their explicit
+interest/financing/admin-fee descriptions, rather than excluded as capital.
+Currency symbols and prefixed amounts are resolved against the selected account's
+broker-verified ISO currency; ambiguous symbols are not assumed to be USD.
+Settled deal amounts, financing,
 commissions and other recognised cash charges are summed in their own currencies.
 Spread is already in broker deal amounts and is not deducted a second time.
 Unclassified transactions, missing amounts/currencies, stale/incomplete history

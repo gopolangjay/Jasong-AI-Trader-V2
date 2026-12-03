@@ -97,7 +97,9 @@ class GuardedDemoMixin:
         # Old decisions cannot be submitted after 300 seconds; retaining a day
         # of keys across restarts is sufficient for once-only submission.
         for old in list(submissions):
-            if float(submissions[old].get("at") or 0) < now-86400:
+            unresolved_close = (submissions[old].get("action") == "CLOSE" and
+                submissions[old].get("state") in {"SUBMITTING", "PENDING_CONFIRMATION", "CLOSE_PENDING", "SUBMISSION_UNCERTAIN"})
+            if float(submissions[old].get("at") or 0) < now-86400 and not unresolved_close:
                 del submissions[old]
         submissions[key] = {"at": now, "action": action, "target": target, "state": "SUBMITTING", **(metadata or {})}
         try:
