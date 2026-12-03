@@ -33,7 +33,7 @@ def policy_status(discretionary: bool | None = None) -> dict:
         "entry_policy": ("ENTER_NOW requires a confirmed M15 trigger, fresh IG quote and available exposure"
                          if discretionary else "AI selects BUY, SELL or WAIT from completed price evidence"),
         "execution_policy": GUARDED_DEMO_POLICY if discretionary else "PROTECTED_DEMO",
-        "exit_policy": "EXPLICIT_MODEL_CLOSE_DECISIONS" if discretionary else "ATTACHED_PROTECTION_AND_HORIZON",
+        "exit_policy": "INDEPENDENT_POSITION_REVIEW_AND_ORIGINAL_MODEL_PROFIT_PROTECTION" if discretionary else "ATTACHED_PROTECTION_AND_HORIZON",
         "fixed_strategy_filters_removed": ["EMA_CROSS", "ADX_REGIME", "RSI_DIVERGENCE",
                                            "ML_CONFIDENCE_FLOORS", "FAST_SCORE", "GEOGRAPHIC_SESSION",
                                            "FORWARD_PRIME", "FIXED_MINIMUM_REWARD_RISK"],

@@ -198,7 +198,7 @@ def _metrics(positions):
             "losses": sum(value < 0 for value in values),
             "breakeven": sum(value == 0 for value in values),
             "win_rate_pct": round(wins / len(values) * 100, 2),
-            "net_realized": float(pnl),
+            "broker_realised_before_operating_costs": float(pnl),
             "avg_per_confirmed_close": round(float(pnl / len(values)), 4),
             "max_realized_drawdown": float(drawdown),
         }

@@ -505,6 +505,28 @@ class IGDemoBroker:
             version=2,
         )
 
+    def transactions(self, *, start: float, end: float) -> Dict[str, Any]:
+        """Read the complete bounded cash history; partial pages are never totals."""
+        from datetime import datetime, timezone
+        rows = []
+        for page in range(1, 21):
+            payload = self._request("GET", "/history/transactions", version=2, query={
+                "type": "ALL", "from": datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+                "to": datetime.fromtimestamp(end, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+                "pageSize": 500, "pageNumber": page,
+            })
+            batch = payload.get("transactions")
+            paging = (payload.get("metadata") or {}).get("pageData") or {}
+            if not isinstance(batch, list) or not all(isinstance(row, dict) for row in batch):
+                raise IGDemoError("IG_TRANSACTION_HISTORY_INVALID")
+            total = paging.get("totalPages")
+            if not isinstance(total, int) or total < 0 or paging.get("pageNumber") != page:
+                raise IGDemoError("IG_TRANSACTION_PAGING_UNVERIFIED")
+            rows.extend(batch)
+            if page >= total:
+                return {"transactions": rows, "complete": True, "start": start, "through": end}
+        raise IGDemoError("IG_TRANSACTION_HISTORY_PAGE_LIMIT")
+
     @staticmethod
     def _normalise_symbol(symbol: str) -> tuple[str, str, str]:
         clean = (
@@ -1982,6 +2004,8 @@ class IGDemoBroker:
     def close_position(
         self,
         deal_id: str,
+        *,
+        close_guard: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Close exactly the broker-reported remaining IG DEMO position size.
 
@@ -2081,6 +2105,8 @@ class IGDemoBroker:
                 f"v1 dealSize={position.get('dealSize')!r}"
             )
 
+        if close_guard is not None:
+            close_guard(item)
         acknowledgement = self._request(
             "POST",
             "/positions/otc",
@@ -2117,7 +2143,7 @@ class IGDemoBroker:
             or ""
         ).upper()
         if deal_status == "REJECTED":
-            raise IGDemoError(
+            raise IGDemoOrderRejected(
                 "IG DEMO rejected close: "
                 f"{confirmation.get('reason') or confirmation}"
             )

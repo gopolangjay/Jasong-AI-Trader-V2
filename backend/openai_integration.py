@@ -20,8 +20,9 @@ from forex_liquidity_lines_strategy import news_blackout_context
 from openai_analyst import OpenAIAnalyst, AnalystUnavailable
 from openai_policy import GUARDED_DEMO_POLICY, STRATEGY_ID, STRATEGY_NAME, policy_status as base_policy
 from runtime_version import VERSION
-from ai_demo_execution import GuardedDemoMixin, entry_reasons as guarded_reasons
+from ai_demo_execution import GuardedDemoMixin, entry_reasons as guarded_reasons, position_key
 from demo_entry_trial import guarded_trial_status
+from position_management import IndependentPositionManagement
 
 AI_ACTIVE_KEYS = (*ACTIVE_EXECUTION_KEYS, "BITCOIN")
 
@@ -105,6 +106,9 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
         self._decision = None
         self._data_errors = {}
         self._analysis_running = False
+        self.independent_position_management = False
+        self._position_analysis_lock = threading.Lock()
+        self._position_decision = None
         super().__init__(**kwargs)
 
     @staticmethod
@@ -157,7 +161,9 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
                     self._data_errors[symbol] = f"MARKET_EVIDENCE_UNAVAILABLE:{type(exc).__name__}"
             self._frames = collected
             self._decision = self.analyst.analyse(snapshots, as_of=now.isoformat(),
-                **({"positions": self.position_source()} if self.discretionary else {}))
+                **({"reserve_for_positions": min(8, self.analyst.max_requests//4)}
+                   if self.independent_position_management and self.position_source() else {}),
+                **({"positions": [] if self.independent_position_management else self.position_source()} if self.discretionary else {}))
         except AnalystUnavailable:
             self._decision = None
         except Exception:
@@ -174,6 +180,32 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
             return dict(self._decision) if self._decision else None
         finally:
             self._analysis_lock.release()
+
+    def review_positions(self, positions):
+        """Position reviews do not fetch or wait for the market-scan pipeline."""
+        if not self._position_analysis_lock.acquire(blocking=False):
+            raise AnalystUnavailable("POSITION_REVIEW_ALREADY_RUNNING")
+        try:
+            self._position_decision = None
+            now = self._now()
+            symbols = {row.get("symbol") for row in positions}
+            snapshots = []
+            frames = dict(self._frames)
+            for seed in self._active_market_seeds():
+                if seed["key"] not in symbols or seed["key"] not in frames:
+                    continue
+                snapshot = self._snapshot(seed, frames[seed["key"]])
+                age = (now-pd.Timestamp(snapshot["last_completed_at"])).total_seconds()
+                if 0 <= age <= 1200:
+                    snapshots.append(snapshot)
+            self._position_decision = self.analyst.analyse(snapshots, as_of=now.isoformat(),
+                                                         positions=positions, review_only=True)
+            return dict(self._position_decision)
+        finally:
+            self._position_analysis_lock.release()
+
+    def position_decision_snapshot(self):
+        return dict(self._position_decision) if self._position_decision else None
 
     def _resolve_execution_market(self, seed):
         if seed["key"] == "BITCOIN":
@@ -356,7 +388,7 @@ class OpenAIPrimeArchitecture(ForwardPrimeArchitecture):
         return result
 
 
-class OpenAIExecutionEngine(GuardedDemoMixin, CategoryExecutionEngine):
+class OpenAIExecutionEngine(IndependentPositionManagement, GuardedDemoMixin, CategoryExecutionEngine):
     VERSION = VERSION
     ACTIVE_SYMBOLS = AI_ACTIVE_KEYS
     ACTIVE_STRATEGY_IDS = (*CategoryExecutionEngine.ACTIVE_STRATEGY_IDS, *REGIME_IDS, STRATEGY_ID)
@@ -366,6 +398,7 @@ class OpenAIExecutionEngine(GuardedDemoMixin, CategoryExecutionEngine):
         self._now = now_func or (lambda: pd.Timestamp.now(tz="UTC"))
         super().__init__(**kwargs)
         if self.discretionary:
+            self._init_position_management()
             self._state.setdefault("entry_trial_started_at", time.time())
             self._state.setdefault("guarded_trial_started_at", time.time())
             self._entry_trial_report = {}
@@ -378,7 +411,9 @@ class OpenAIExecutionEngine(GuardedDemoMixin, CategoryExecutionEngine):
             # A reporting failure must not interrupt trade management.
             self._entry_trial_report = {**self._entry_trial_report, "report_error": "TRIAL_REPORT_UNAVAILABLE"}
         else:
-            self._entry_trial_report = {**report, "updated_at": time.time(), "report_error": None}
+            self._entry_trial_report = {**report, "realised_profit": getattr(self, "_profit_report", {}),
+                                       "position_management": self.position_management_status(),
+                                       "updated_at": time.time(), "report_error": None}
 
     def _persist(self):
         super()._persist()
@@ -424,8 +459,20 @@ class OpenAIExecutionEngine(GuardedDemoMixin, CategoryExecutionEngine):
         if self.discretionary:
             if not demo_only(self.broker):
                 raise RuntimeError("IG_DEMO_REQUIRED")
+            previously_open = list(self._open_positions())
             rows = super()._reconcile(broker_rows=self._guarded_broker_rows())
+            for row in previously_open:
+                if row.get("status") == "CLOSED_RECONCILED":
+                    row["close_state"] = "CLOSED_VERIFIED_BY_RECONCILIATION"
+                    self._record_managed_decision({"position_key": position_key(row["deal_id"]),
+                        "action": "CLOSE", "outcome": "CLOSED_VERIFIED_BY_RECONCILIATION",
+                        "context_id": row.get("model_close_context_id")})
+                    for submission in self._state.get("ai_decision_submissions", {}).values():
+                        if submission.get("action") == "CLOSE" and submission.get("deal_id") == row.get("deal_id"):
+                            submission["state"] = "CLOSED_VERIFIED_BY_RECONCILIATION"
             self._recover_discretionary_orders(rows)
+            self._recover_owned_positions(rows)
+            self._broker_snapshot = rows
             return rows
         return super()._reconcile()
 
@@ -456,4 +503,6 @@ class OpenAIExecutionEngine(GuardedDemoMixin, CategoryExecutionEngine):
                        last_guarded_entry_check=self._state.get("last_guarded_entry_check"),
                        last_order_error=self._state.get("last_order_error"),
                        last_model_close_error=self._state.get("last_model_close_error"))
+            out["position_management"] = self.position_management_status()
+            out["realised_profit"] = getattr(self, "_profit_report", {})
         return out

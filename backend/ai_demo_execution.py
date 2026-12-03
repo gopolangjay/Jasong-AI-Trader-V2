@@ -49,6 +49,8 @@ def entry_reasons(row, now):
 
 
 def _number(value):
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
         return number if math.isfinite(number) else None
@@ -130,7 +132,7 @@ class GuardedDemoMixin:
         if not isinstance(positions, list):
             raise GuardedEntryBlocked("BROKER_EXPOSURE_UNAVAILABLE")
         rows = self._broker_rows(payload)
-        if len(rows) != len(positions) or any(
+        if len(rows) != len(positions) or len({row.get("deal_id") for row in rows}) != len(rows) or any(
             not row["deal_id"] or not row["epic"] or row["direction"] not in {"BUY", "SELL"} for row in rows
         ):
             raise GuardedEntryBlocked("BROKER_EXPOSURE_UNAVAILABLE")
@@ -278,55 +280,31 @@ class GuardedDemoMixin:
         engine = getattr(self, "analysis_engine", None)
         if not engine or not demo_only(self.broker):
             return
-        decision = engine.decision_snapshot()
-        if not decision or not 0 <= self._now().timestamp()-float(decision["created_at"]) <= 300:
-            return
-        by_key = {position_key(row["deal_id"]): row for row in self._open_positions()
-                  if row.get("deal_id") and str(row.get("deal_reference", "")).startswith("JSCAT_")}
-        for item in decision.get("position_decisions", []):
-            if item.get("action") != "CLOSE" or close_reason_issue(item.get("reason")):
-                continue
-            row = by_key.get(item["position_key"])
-            if row is None:
-                continue
-            key = "CLOSE:"+decision["context_id"]+":"+item["position_key"]
-            try:
-                if not self._durable_submission(key, "CLOSE", item["position_key"]):
-                    continue
-                result = self.broker.close_position(row["deal_id"]) or {}
-                confirmed = result.get("closeVerified") is True or str(result.get("status", "")).upper() in {
-                    "CLOSED_VERIFIED", "ALREADY_CLOSED_OR_NOT_FOUND"}
-                row.update(close_result=result, model_close_action="CLOSE", model_close_reason=item["reason"],
-                           model_close_context_id=decision["context_id"],
-                           close_state="CLOSED_VERIFIED" if confirmed else "PENDING_OR_DEFERRED")
-                if confirmed:
-                    row.update(status="CLOSED", closed_at=time.time())
-                    self._state["closes"] = int(self._state.get("closes") or 0)+1
-                self._state["ai_decision_submissions"][key]["state"] = row["close_state"]
-                self._state["last_model_close_error"] = None
-                self._journal("AI_DEMO_CLOSE", deal_id=row["deal_id"], confirmed=confirmed,
-                              reason=item["reason"])
-            except Exception as exc:
-                self._state["last_model_close_error"] = {"at": time.time(), "position_key": item["position_key"],
-                                                        "error": f"{type(exc).__name__}: {exc}"}
-            self._persist()
+        decision = (engine.position_decision_snapshot() if getattr(engine, "independent_position_management", False)
+                    else engine.decision_snapshot())
+        return self._apply_position_decision(decision)
 
     def _guarded_tick(self):
-        with self._lock:
-            try:
+        # Scanning can load dozens of markets. Never hold the portfolio lock
+        # while waiting for rankings: the independent exit worker needs it.
+        try:
+            with self._lock:
                 if not demo_only(self.broker):
                     raise RuntimeError("IG_DEMO_REQUIRED")
                 self._reconcile()
-                if self.enabled and self.broker.configured():
-                    rankings = self.ranking_source() or {}
+                if not getattr(getattr(self, "analysis_engine", None), "independent_position_management", False):
                     self._discretionary_closes()
-                    rows = [dict(row) for bucket in rankings.values() for row in bucket]
-                    rows.sort(key=lambda row: row.get("openai_priority") or 999)
-                    for row in rows:
+            rankings = self.ranking_source() or {} if self.enabled and self.broker.configured() else {}
+            rows = [dict(row) for bucket in rankings.values() for row in bucket]
+            rows.sort(key=lambda row: row.get("openai_priority") or 999)
+            with self._lock:
+                for row in rows:
+                    if self.enabled:
                         self._guarded_open(row)
                 self._state["last_error"] = None
-            except Exception as exc:
-                self._state["last_error"] = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:
+            self._state["last_error"] = f"{type(exc).__name__}: {exc}"
+        with self._lock:
             self._state["last_tick_at"] = time.time()
             self._persist()
-            return self.status()
+        return self.status()

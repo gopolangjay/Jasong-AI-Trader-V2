@@ -1357,6 +1357,8 @@ def install_chatgpt_actions(
             "broker": _call_first(broker, ("status",)) or {},
             "take_profit": _take_profit_status(broker),
             "forward_performance": _trade_summary(forward_rows),
+            "realised_profit": _call_first(portfolio, ("realised_profit_status",)) or {},
+            "position_management": _call_first(portfolio, ("position_management_status",)) or {},
             "actions": {
                 "enabled": status.get("enabled"),
                 "read_access": status.get("read_access"),
@@ -1393,6 +1395,9 @@ def install_chatgpt_actions(
             "authority": "BROKER_SETTLED_FORWARD_ONLY",
             "performance_assessment_ready": assessment_ready,
             "performance": summary,
+            "realised_profit": _call_first(portfolio, ("realised_profit_status",)) or {},
+            "position_management": _call_first(portfolio, ("position_management_status",)) or {},
+            "openai_runtime": _call_first(intelligence, ("analyst_status",)) or {},
             "account": account,
             "open_positions": open_positions,
             "open_positions_returned": len(open_positions),
@@ -1406,9 +1411,10 @@ def install_chatgpt_actions(
                     if summary.get("cash_pnl_complete")
                     else "PARTIAL_DO_NOT_TREAT_AS_TOTAL_LIFETIME_CASH_PNL"
                 ),
+                "net_profit": "USE_REALISED_PROFIT_LEDGER; OPERATING_COSTS_ARE_ESTIMATES_UNLESS_VERIFIED",
                 "r_metrics": "USE_R_SOURCE_COUNTS_TO_DISTINGUISH_TRUE_R_FROM_BINARY_FALLBACK",
                 "mfe_mae": "BROKER_OBSERVED_EXIT_SIDE_QUOTES; REST-observed, not tick-perfect",
-                "take_profit": "30% favourable price move from entry; IG DEMO native limitLevel is primary, server-observed close is fallback",
+                "take_profit": "USE_ACTIVE_POSITION_MANAGEMENT_POLICY; LEGACY_TAKE_PROFIT_TELEMETRY_IS_NOT_THE_ACTIVE_GUARDED_EXIT_POLICY",
             },
             "live_money_execution": False,
         })

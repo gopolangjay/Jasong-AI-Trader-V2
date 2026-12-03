@@ -147,6 +147,11 @@ class CategoryExecutionEngine:
                 "bid": market.get("bid"),
                 "offer": market.get("offer"),
                 "profit_loss": position.get("profit") if position.get("profit") is not None else position.get("profitLoss"),
+                "currency": position.get("currency") or position.get("currencyCode"),
+                "opened_at_utc": position.get("createdDateUTC"),
+                "quote_update_utc": market.get("updateTimeUTC"),
+                "quote_update_timestamp_utc": market.get("updateTimestampUTC"),
+                "delay_time": market.get("delayTime"),
             })
         return rows
 

@@ -410,9 +410,14 @@ def install_specialist_market_system(
     )
     if discretionary:
         portfolio.analysis_engine = intelligence
+        intelligence.independent_position_management = True
         intelligence.position_source = portfolio.discretionary_position_context
         app.add_api_route("/strategy/entry-trial", portfolio.entry_trial_status,
                           methods=["GET"], name="ig_demo_entry_trial_status")
+        app.add_api_route("/strategy/position-management", portfolio.position_management_status,
+                          methods=["GET"], name="ig_demo_position_management_status")
+        app.add_api_route("/strategy/realised-profit", portfolio.realised_profit_status,
+                          methods=["GET"], name="ig_demo_realised_profit_status")
     forward_prime.attach_category_portfolio(
         portfolio
     )
