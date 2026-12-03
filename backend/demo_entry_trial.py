@@ -239,10 +239,11 @@ def guarded_trial_status(positions, state):
     ]
     checked = {
         event["setup_id"]: event for event in state.get("journal", [])
-        if event.get("event") == "GUARDED_ENTRY_CHECK"
+        if event.get("event") == "GUARDED_ENTRY_CHECK" and event.get("at", 0) >= started_at
     }
     return {
         "version": VERSION, "trial_id": LIVE_TRIAL_ID, "mode": "IG_DEMO_GUARDED_EXECUTION",
+        "run_id": state.get("current_trial_id"),
         "execution_policy": GUARDED_DEMO_POLICY, "started_at": started_at,
         "started_at_sast": datetime.fromtimestamp(started_at, SAST).isoformat(timespec="seconds"),
         "live_money_execution": False, "extra_model_calls": 0,

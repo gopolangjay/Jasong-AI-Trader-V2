@@ -120,6 +120,9 @@ class GuardedDemoMixin:
             return False, "UNKNOWN_AI_STRATEGY_OR_MARKET"
         if row.get("version") != VERSION:
             return False, "ENTRY_VERSION_MISMATCH"
+        started = self._state.get("fresh_trial_started_at")
+        if started is not None and row.get("trial_started_at") != started:
+            return False, "DECISION_PRECEDES_CURRENT_TRIAL"
         reasons = entry_reasons(row, self._now())
         if reasons:
             return False, ", ".join(reasons)

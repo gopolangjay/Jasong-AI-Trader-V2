@@ -52,6 +52,11 @@ class ClosePositionBody(ConfirmBody):
     deal_id: str = Field(..., min_length=1, max_length=120)
 
 
+class FreshTrialBody(ConfirmBody):
+    request_id: str = Field(..., min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    resume: bool = True
+
+
 def _public_base_url() -> str:
     return os.getenv(
         "JASONG_ACTIONS_PUBLIC_BASE_URL",
@@ -1009,6 +1014,13 @@ def build_actions_openapi() -> Dict[str, Any]:
                 }
             },
             "schemas": {
+                "FreshTrialRequest": {
+                    "type": "object", "required": ["confirm", "request_id"],
+                    "properties": {"confirm": {"type": "boolean"},
+                        "request_id": {"type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$"},
+                        "resume": {"type": "boolean", "default": True}},
+                    "additionalProperties": False,
+                },
                 "ConfirmRequest": {
                     "type": "object",
                     "required": ["confirm"],
@@ -1262,6 +1274,11 @@ def build_actions_openapi() -> Dict[str, Any]:
                     "Closes only an open JSCAT-owned Category position by deal ID. It cannot close manual, Compound, learning or live-money positions.",
                     {"$ref": "#/components/schemas/ClosePositionRequest"},
                 )
+            },
+            "/assistant/write/start-demo-trial": {
+                "post": post_op("startFreshDemoTrial", "Start a fresh IG DEMO trial",
+                    "Requires paused entries, a broker-flat book and no unresolved entry submissions. Archives previous results, records an opening balance and starts a new measurement window. Daily API budgets are preserved; request_id is idempotent.",
+                    {"$ref": "#/components/schemas/FreshTrialRequest"})
             },
         },
     }
@@ -1692,6 +1709,18 @@ def install_chatgpt_actions(
         _audit("close_category", write=True, deal_id=body.deal_id, closed=result.get("closed"))
         return _safe_json(result)
 
+    async def start_trial(request: Request, body: FreshTrialBody) -> Dict[str, Any]:
+        _require_key(request)
+        _require_confirm(body.confirm)
+        _write_slot()
+        _assert_demo_only(broker)
+        method = getattr(portfolio, "start_fresh_trial", None)
+        if not callable(method):
+            raise HTTPException(status_code=409, detail="Guarded DEMO trial is unavailable")
+        result = method(body.request_id, resume=body.resume)
+        _audit("start_fresh_demo_trial", write=True, started=result.get("started"), run_id=body.request_id)
+        return JSONResponse(_safe_json(result), status_code=200 if result.get("started") else 409)
+
     app.add_api_route("/assistant/privacy", privacy, methods=["GET"], name="jasong_actions_privacy")
     app.add_api_route("/assistant/openapi.json", openapi_doc, methods=["GET"], name="jasong_actions_openapi")
     app.add_api_route("/assistant/status", actions_status, methods=["GET"], name="jasong_actions_status")
@@ -1714,6 +1743,7 @@ def install_chatgpt_actions(
     app.add_api_route("/assistant/write/category-autotrade", category_autotrade, methods=["POST"], name="jasong_actions_category_autotrade")
     app.add_api_route("/assistant/write/open-qualified", open_qualified, methods=["POST"], name="jasong_actions_open_qualified")
     app.add_api_route("/assistant/write/close-category-position", close_category, methods=["POST"], name="jasong_actions_close_category")
+    app.add_api_route("/assistant/write/start-demo-trial", start_trial, methods=["POST"], name="jasong_actions_start_demo_trial")
 
     app.state.jasong_actions_installed = True
     app.state.jasong_actions_status = status
