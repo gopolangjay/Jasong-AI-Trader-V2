@@ -50,12 +50,15 @@ class DiscretionaryBroker(DemoBroker):
         kwargs["entry_guard"](quote)
         self.opened.append(kwargs)
         return {"dealId": "D"+str(len(self.opened)), "dealReference": kwargs["deal_reference"],
-                "dealStatus": "ACCEPTED", "level": 1.2, "size": kwargs["size"], "entry_quote": quote}
+                "dealStatus": "ACCEPTED", "level": quote["offer"] if kwargs["direction"] == "BUY" else quote["bid"],
+                "size": kwargs["size"], "entry_quote": quote}
 
     def positions(self):
         return {"positions": [
             {"position": {"dealId": "D"+str(i), "dealReference": order["deal_reference"],
-                          "direction": order["direction"], "size": order["size"], "level": 1.2},
+                          "direction": order["direction"], "size": order["size"],
+                          "level": self.quote_price+.0001 if order["direction"] == "BUY" else self.quote_price,
+                          "stopLevel": order.get("stop_level"), "limitLevel": order.get("limit_level")},
              "market": {"epic": order["epic"], "bid": 1.21, "offer": 1.211, "marketStatus": "TRADEABLE"}}
             for i, order in enumerate(self.opened, 1) if "D"+str(i) not in self.closed]}
 
@@ -78,7 +81,7 @@ class DiscretionaryDemoTests(unittest.TestCase):
             decision = {"context_id": context["context_id"], "proposals": [{
                 "symbol": self.proposal_symbol, "direction": "BUY", "size": None,
                 "stop_price": ref - .01 if self.trial_entry else None,
-                "target_price": ref + .01 if self.trial_entry else None,
+                "target_price": ref + .02 if self.trial_entry else None,
                 "holding_minutes": None, "trial_entry": self.trial_entry,
                 "reason": "Observed continuation supports entry."}],
                 "position_decisions": self.position_decisions, "wait_reason": "Other markets WAIT."}
@@ -106,7 +109,7 @@ class DiscretionaryDemoTests(unittest.TestCase):
     def position_decision(action="CLOSE", reason="Close because the price failed to hold support.", deal="D1"):
         return {"position_key": position_key(deal), "action": action, "reason": reason}
 
-    def test_guarded_entry_uses_model_levels_without_attaching_broker_orders(self):
+    def test_guarded_entry_attaches_and_verifies_model_protection(self):
         row = self.selected()
         self.execution.max_open_positions = self.execution.max_per_category = 0
         self.execution.global_ig_max_positions = self.execution.max_daily_fx_entries = 0
@@ -116,11 +119,14 @@ class DiscretionaryDemoTests(unittest.TestCase):
         self.execution._open_candidate(row, [])
         self.assertEqual(len(self.broker.opened), 1)
         order = self.broker.opened[0]
-        self.assertFalse({"stop_level", "limit_level", "max_spread_bps"} & order.keys())
+        self.assertEqual(order["stop_level"], row["model_stop_price"])
+        self.assertEqual(order["limit_level"], row["model_target_price"])
+        self.assertEqual(order["max_spread_bps"], row["spread_gate_bps"])
         self.assertEqual(order["size"], .1)
         tracked = self.execution.positions()[0]
         self.assertIsNone(tracked["due_at"])
-        self.assertIsNone(tracked["protective_stop_price"])
+        self.assertEqual(tracked["protective_stop_price"], row["model_stop_price"])
+        self.assertTrue(tracked["native_protection"]["verified"])
         self.assertIsNone(self.execution.status()["risk_per_trade_pct"])
         self.assertEqual(tracked["execution_policy"], GUARDED_DEMO_POLICY)
         self.assertTrue(tracked["entry_trial"]["admitted"])
@@ -133,6 +139,62 @@ class DiscretionaryDemoTests(unittest.TestCase):
             state_path=self.directory.name+"/positions.json", now_func=lambda: NOW, discretionary=True)
         restarted._open_candidate(row, [])
         self.assertEqual(len(self.broker.opened), 1)
+
+    def test_missing_native_protection_closes_and_blocks_orders_across_restart(self):
+        row = self.selected()
+        positions = self.broker.positions
+        def stripped():
+            snapshot = positions()
+            for item in snapshot["positions"]:
+                item["position"]["stopLevel"] = None
+            return snapshot
+        with patch.object(self.broker, "positions", side_effect=stripped), patch.object(
+            self.broker, "close_position", return_value={"status": "CLOSE_PENDING", "closeVerified": False}
+        ) as close:
+            self.execution._open_candidate(row, [])
+            tracked = self.execution._state["positions"][0]
+            self.assertFalse(tracked["native_protection"]["verified"])
+            self.assertEqual(tracked["close_state"], "CLOSE_PENDING")
+            restarted = OpenAIExecutionEngine(broker=self.broker, ranking_source=lambda: {},
+                state_path=self.directory.name+"/positions.json", now_func=lambda: NOW, discretionary=True)
+            restarted._reconcile()
+            restarted._verify_entry_protection(restarted._state["positions"][0])
+            self.assertFalse(restarted._open_candidate({**row, "setup_id": "different-decision"}, []))
+            self.assertEqual(restarted._state["last_guarded_entry_check"]["reason"],
+                             "UNVERIFIED_ENTRY_PROTECTION_BLOCKS_NEW_ORDERS")
+            close.assert_called_once_with("D1")
+            self.assertEqual(len(self.broker.opened), 1)
+
+    def test_actual_fill_slippage_below_minimum_requests_verified_close(self):
+        row = self.selected()
+        positions = self.broker.positions
+        def slipped():
+            snapshot = positions()
+            for item in snapshot["positions"]:
+                item["position"]["level"] = row["model_target_price"]-.001
+            return snapshot
+        with patch.object(self.broker, "positions", side_effect=slipped):
+            self.execution._open_candidate(row, [])
+        tracked = self.execution._state["positions"][0]
+        self.assertEqual(tracked["protection_failure_exit"], "FILL_REWARD_RISK_BELOW_MINIMUM")
+        self.assertEqual(tracked["status"], "CLOSED")
+        self.assertEqual(self.broker.closed, ["D1"])
+
+    def test_post_fill_read_failure_and_native_instant_close_are_distinguished(self):
+        row = self.selected()
+        self.execution._open_candidate(row, [])
+        tracked = self.execution._state["positions"][0]
+        with patch.object(self.broker, "positions", side_effect=TimeoutError), patch.object(
+            self.broker, "close_position", return_value={"status": "CLOSE_PENDING", "closeVerified": False}
+        ) as close:
+            self.execution._verify_entry_protection(tracked)
+            self.assertEqual(tracked["protection_failure_exit"], "BROKER_PROTECTION_UNVERIFIED")
+            close.assert_called_once()
+        with patch.object(self.broker, "positions", return_value={"positions": []}), patch.object(
+            self.broker, "close_position") as close:
+            self.execution._verify_entry_protection(tracked)
+            self.assertEqual(tracked["status"], "CLOSED_RECONCILED")
+            close.assert_not_called()
 
     def test_guarded_trial_submits_only_one_entry_and_serves_metrics_without_execution_lock(self):
         row = self.selected()
@@ -331,7 +393,7 @@ class DiscretionaryDemoTests(unittest.TestCase):
             "currencies": [{"code": "USD", "isDefault": True}]}, "snapshot": {
                 "marketStatus": "TRADEABLE", "updateTimestampUTC": (NOW.timestamp() - 2) * 1000,
                 "priceLadder": [{"bid": "1.2000", "ask": "1.2001"}], "delayTime": 0,
-            }})
+            }, "dealingRules": {"minNormalStopOrLimitDistance": {"value": .00001, "unit": "POINTS"}}})
         broker._min_deal_size = Mock(return_value=.1)
         broker._deal_size_increment = Mock(return_value=.1)
         broker._session = SimpleNamespace(last_used_at=None)
@@ -341,17 +403,22 @@ class DiscretionaryDemoTests(unittest.TestCase):
             broker.open_epic_position(epic="EURUSD.DEMO", direction="BUY", size=.1)
         with self.assertRaisesRegex(IGDemoError, "GUARDED_ENTRY_REQUIRED"):
             broker._request("POST", "/positions/otc", payload={})
+        with self.assertRaisesRegex(IGDemoError, "ATTACHED_PROTECTION_REQUIRED"):
+            broker.open_epic_position(epic="EURUSD.DEMO", direction="BUY", size=.1, entry_guard=Mock())
+        with self.assertRaisesRegex(IGDemoError, "ATTACHED_PROTECTION_REQUIRED"):
+            broker._request("POST", "/positions/otc", payload={}, entry_preflight=Mock())
         broker._raw_request.assert_not_called()
         rejected = Mock(side_effect=IGDemoError("STALE_QUOTE"))
+        protection = dict(stop_level=1.19, limit_level=1.22, max_spread_bps=10)
         with self.assertRaisesRegex(IGDemoError, "STALE_QUOTE"):
-            broker.open_epic_position(epic="EURUSD.DEMO", direction="BUY", size=.1, entry_guard=rejected)
+            broker.open_epic_position(epic="EURUSD.DEMO", direction="BUY", size=.1, entry_guard=rejected, **protection)
         broker._raw_request.assert_not_called()
         guard = Mock(side_effect=lambda _: broker._raw_request.assert_not_called())
-        result = broker.open_epic_position(epic="EURUSD.DEMO", direction="BUY", size=.1, entry_guard=guard)
+        result = broker.open_epic_position(epic="EURUSD.DEMO", direction="BUY", size=.1, entry_guard=guard, **protection)
         guard.assert_called_once()
         payload = broker._raw_request.call_args.kwargs["payload"]
-        self.assertNotIn("stopLevel", payload)
-        self.assertNotIn("limitLevel", payload)
+        self.assertEqual(payload["stopLevel"], protection["stop_level"])
+        self.assertEqual(payload["limitLevel"], protection["limit_level"])
         self.assertEqual(payload["orderType"], "MARKET")
         self.assertEqual(result["entry_quote"]["bid"], 1.2)
         self.assertEqual(result["entry_quote"]["offer"], 1.2001)
@@ -359,7 +426,7 @@ class DiscretionaryDemoTests(unittest.TestCase):
         broker._raw_request.reset_mock()
         broker.confirm.return_value = {"dealStatus": "REJECTED", "reason": "SIZE_INCREMENT"}
         with self.assertRaises(IGDemoOrderRejected):
-            broker.open_epic_position(epic="EURUSD.DEMO", direction="BUY", size=.1, entry_guard=Mock())
+            broker.open_epic_position(epic="EURUSD.DEMO", direction="BUY", size=.1, entry_guard=Mock(), **protection)
         broker._raw_request.assert_called_once()
         broker._request("POST", "/positions/otc", extra_headers={"_method": "DELETE"})
         self.assertEqual(broker._raw_request.call_args.kwargs["extra_headers"], {"_method": "DELETE"})

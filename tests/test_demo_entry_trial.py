@@ -16,7 +16,7 @@ def signal(symbol="USDJPY", side="BUY", action="ENTER_NOW", rule="CLOSE_ABOVE", 
     return {
         "symbol": symbol, "direction": side, "ig_epic": f"IG.{symbol}",
         "model_stop_price": 159.12 if side == "BUY" else 159.60,
-        "model_target_price": 159.60 if side == "BUY" else 159.12,
+        "model_target_price": 159.60 if side == "BUY" else 158.70,
         "spread_gate_bps": 10,
         "trial_entry": {"action": action, "confirmation": {"rule": rule, "price": level}},
         "trial_decision_at": NOW - 1,
@@ -78,6 +78,36 @@ def test_all_open_positions_including_legacy_and_manual_count_toward_exposure():
     assert evaluate_entry(signal(), quote(), [rejected])["reason"] == "MARKET_ALREADY_OPEN"
     manual = {"epic": "CS.D.USDJPY.MINI.IP", "market_name": "Weekend USD/JPY", "direction": "BUY"}
     assert evaluate_entry(signal("GBPJPY"), quote("GBPJPY"), [manual])["reason"] == "SAME_DIRECTION_YEN_EXPOSURE"
+
+
+def test_bitcoin_loss_entry_is_rejected_at_the_actual_executable_quote():
+    candidate = {**signal("BITCOIN", side="SELL", rule="CLOSE_BELOW", level=52000),
+                 "model_stop_price": 52780, "model_target_price": 50700,
+                 "trial_m15_closes": [(OPEN-2*M15, 52010), (OPEN-M15, 51900)]}
+    result = evaluate_entry(candidate, quote("BITCOIN", bid=51362, offer=51407), [])
+    assert result["reason"] == "ENTRY_REWARD_RISK_BELOW_MINIMUM"
+    assert abs(result["reward_risk"]-662/1418) < 1e-10
+    assert not result["admitted"]
+    # A live move away from the candle reference must not inherit its old ratio.
+    candidate["model_stop_price"], candidate["model_target_price"] = 52000, 49000
+    candidate["trial_entry"]["confirmation"]["price"] = 51950
+    assert evaluate_entry(candidate, quote("BITCOIN", bid=51362, offer=51407), [])["admitted"]
+    result = evaluate_entry(candidate, quote("BITCOIN", bid=50100, offer=50145), [])
+    assert result["reason"] == "ENTRY_REWARD_RISK_BELOW_MINIMUM"
+
+
+def test_reward_risk_boundary_includes_entry_spread_for_both_directions():
+    for side, bid, offer, stop, target, rule, trigger in (
+        ("BUY", 99, 100, 90, 115, "CLOSE_ABOVE", 98),
+        ("SELL", 100, 101, 110, 85, "CLOSE_BELOW", 102),
+    ):
+        candidate = {**signal(side=side, rule=rule, level=trigger),
+            "model_stop_price": stop, "model_target_price": target, "spread_gate_bps": 200,
+            "trial_m15_closes": [(OPEN-2*M15, 99.4), (OPEN-M15, 99.5)]}
+        result = evaluate_entry(candidate, quote(bid=bid, offer=offer), [])
+        assert result["admitted"] and result["reward_risk"] == 1.5
+        candidate["model_target_price"] = target-.01 if side == "BUY" else target+.01
+        assert evaluate_entry(candidate, quote(bid=bid, offer=offer), [])["reason"] == "ENTRY_REWARD_RISK_BELOW_MINIMUM"
 
 
 def test_trial_metrics_use_only_broker_cash_in_each_currency_and_ignore_old_trades():

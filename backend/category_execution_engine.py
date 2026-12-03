@@ -141,6 +141,8 @@ class CategoryExecutionEngine:
                 "direction": str(position.get("direction") or "").upper(),
                 "size": position.get("size") if position.get("size") is not None else position.get("dealSize"),
                 "level": position.get("level"),
+                "stop_level": position.get("stopLevel"),
+                "limit_level": position.get("limitLevel"),
                 "epic": market.get("epic") or position.get("epic"),
                 "market_name": market.get("instrumentName") or market.get("marketName"),
                 "market_status": market.get("marketStatus"),

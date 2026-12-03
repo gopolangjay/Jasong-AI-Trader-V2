@@ -18,8 +18,24 @@ A positive model `size` is in IG contract units; null uses the existing configur
 IG default. IG enforces minimum-size, increment, market, margin and order rules.
 The executor requires a broker confirmation to record a fill.
 
-Guarded entries use market orders. The model's stop and target validate entry
-geometry and do not attach an order. Models explicitly choose `HOLD` or `CLOSE`
+Guarded entries require at least **1.5 reward per unit of risk** from the
+executable IG entry side (BUY offer / SELL bid), with spread already included.
+This is a trial admission rule, not evidence of profitability. The model must
+choose realistic observed levels and WAIT rather than stretch a target or
+tighten invalidation to pass. The 3 December Bitcoin short (51,362 entry,
+52,780 stop, 50,700 target) offers only 0.467R and is rejected by this rule.
+
+Guarded market orders attach the original model stop and target in the same IG
+request. The executor checks dealing distances without widening the stop or
+removing protection. IG can reject an unsupported order; no unprotected retry
+is allowed. A strict broker read verifies both held levels and reward/risk
+using the actual fill. Missing/changed protection, an unverifiable read or a
+fill below 1.5R requests an immediate owned-position close and blocks further
+entries until resolved. Pending confirmations remain pending and are not
+duplicated across restart. Native stops are not guaranteed: gaps and slippage
+can produce a worse exit. They continue to exist at IG while the app is down.
+
+Models explicitly choose `HOLD` or `CLOSE`
 for owned positions using their reconciled broker quotes, available P&L and
 original rationale. A separate position-management worker runs every five
 minutes, independently of the M15 market scanner and entry-enable switch.

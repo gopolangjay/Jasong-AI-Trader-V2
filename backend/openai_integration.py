@@ -19,7 +19,7 @@ from regime_strategy import completed_frames, features, STRATEGY_IDS as REGIME_I
 from regime_integration import current_session
 from forex_liquidity_lines_strategy import news_blackout_context
 from openai_analyst import OpenAIAnalyst, AnalystUnavailable
-from openai_policy import GUARDED_DEMO_POLICY, STRATEGY_ID, STRATEGY_NAME, policy_status as base_policy
+from openai_policy import GUARDED_DEMO_POLICY, STRATEGY_ID, STRATEGY_NAME, MINIMUM_ENTRY_REWARD_RISK, policy_status as base_policy
 from runtime_version import VERSION
 from ai_demo_execution import GuardedDemoMixin, entry_reasons as guarded_reasons, position_key
 from demo_entry_trial import guarded_trial_status
@@ -523,9 +523,10 @@ class OpenAIExecutionEngine(IndependentPositionManagement, GuardedDemoMixin, Cat
             out.update(execution_policy=GUARDED_DEMO_POLICY, risk_policy="MARKET_AND_YEN_EXPOSURE_LIMITS",
                        risk_per_trade_pct=None, max_daily_entries_south_africa=None, max_open_positions=None,
                        global_ig_max_positions=None, global_remaining_positions=None, max_per_category=None,
-                       max_tracks_per_epic=1, max_positions_per_yen_direction=1, mandatory_attached_protection=False,
+                       max_tracks_per_epic=1, max_positions_per_yen_direction=1, mandatory_attached_protection=True,
+                       minimum_target_r=MINIMUM_ENTRY_REWARD_RISK,
                        guarded_entry_preflight=True, fresh_ig_quote_and_spread_required=True,
-                       quote_spread_dealing_distance_preflight=False,
+                       quote_spread_dealing_distance_preflight=True,
                        exit_policy=out["regime_policy"]["exit_policy"],
                        last_guarded_entry_check=self._state.get("last_guarded_entry_check"),
                        last_order_error=self._state.get("last_order_error"),

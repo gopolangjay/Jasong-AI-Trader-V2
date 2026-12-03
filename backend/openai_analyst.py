@@ -71,13 +71,21 @@ The quote is indicative, can be unavailable or stale, and does not establish the
 actual fill or realized cash P&L. Candle closes or midpoints are not exit quotes.
 The entry guard checks closed M15 confirmation, the current IG quote and spread,
 stop and target geometry, one position per market and one per direction of yen exposure.
+For ENTER_NOW require at least 1.5 units of potential reward per unit of risk.
+Use realistic observed support/resistance for the stop and target. Do not move
+the target farther away or tighten the invalidation just to meet this ratio.
+Avoid chasing an extended move into nearby opposing support/resistance; WAIT
+when a defensible entry, invalidation and target do not leave enough reward.
+The executor rechecks reward/risk using the executable quote and actual fill,
+attaches the original stop and target at IG, and verifies them after entry.
 IG applies its own market, margin, minimum-size and order rules.
 size is in IG contract units: use null for the user's configured broker default size
 unless a different contract size is supported by the supplied evidence. Never invent
 account balance, leverage, contract value, available margin or a win probability.
 Supply stop_price and target_price in the market's price units for every ENTER_NOW.
 The executor checks these levels at entry. holding_minutes is an optional review horizon.
-Closes are explicit decisions, not implied by an opposite entry or an advisory level.
+Model closes are explicit decisions, not implied by an opposite entry.
+IG-held stops/targets and independent protection can also close a position.
 For each proposal, set the entry action in trial_entry.
 Use WAIT if the setup needs any future price action, or if you cannot identify a
 concrete price confirmation, invalidation and target. Use ENTER_NOW only when all

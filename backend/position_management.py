@@ -228,6 +228,11 @@ class IndependentPositionManagement:
             for row in rows:
                 if not str(row.get("deal_reference") or "").startswith("JSCAT_"):
                     continue
+                outcome = self._verify_entry_protection(row, broker_rows=self._broker_snapshot)
+                if outcome:
+                    outcomes.append(outcome)
+                if outcome or row.get("status") != "OPEN":
+                    continue
                 broker = row.get("broker") or {}
                 price, entry = executable_quote(broker, now), _number(row.get("entry_level"))
                 if price is not None and entry is not None:
