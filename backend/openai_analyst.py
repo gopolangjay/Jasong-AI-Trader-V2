@@ -126,6 +126,25 @@ class DiscretionaryDecision(BaseModel):
     wait_reason: str = Field(max_length=500)
 
 
+class PositionReviewDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    context_id: str = Field(min_length=1, max_length=64)
+    position_decisions: list[PositionDecision] = Field(max_length=1000)
+    wait_reason: str = Field(max_length=500)
+
+
+POSITION_REVIEW_INSTRUCTIONS = DISCRETIONARY_INSTRUCTIONS + """
+This request is ONLY position management. No entry proposals are permitted.
+Review every supplied open position. Give one HOLD or CLOSE per position_key,
+with a concise rationale under 120 characters. An OBSERVE_ONLY position must HOLD.
+Use the supplied costs and cost-coverage flags; unknown costs are not zero.
+Do not treat unrealized gains as realized profit. If candles are unavailable,
+explain the limitation and use HOLD unless current executable-price evidence
+independently supports closing. Advisory stops/targets and review horizons are
+original trade evidence. Never invent missing price evidence or charges.
+"""
+
+
 _HOLD_LANGUAGE = re.compile(
     r"(?:^|[.!?;:])\s*(?:hold|retain|maintain|stay (?:long|short))\b"
     r"|\b(?:hold|retain|maintain)\s+(?:(?:the|this|our|current|existing)\s+)?"
@@ -164,6 +183,7 @@ class OpenAIAnalyst:
         self._clock = clock or time.time
         self._lock = threading.RLock()
         self._budget = {"day": "", "requests": 0, "input_tokens": 0, "output_tokens": 0}
+        saved = {}
         try:
             saved = json.loads(self.state_path.read_text())
             for key in self._budget:
@@ -178,6 +198,15 @@ class OpenAIAnalyst:
         self._last_position_decisions = []
         self._last_entry_validation_error = None
         self._wait_reason = None
+        saved_runtime = saved.get("runtime", {}) if isinstance(saved, dict) else {}
+        self._last_success = saved_runtime.get("last_success_at")
+        self._last_response_id = saved_runtime.get("last_response_id")
+        self._last_error = saved_runtime.get("last_error")
+        self._last_attempt = saved_runtime.get("last_attempt_at")
+        self._next_request_at = float(saved_runtime.get("next_request_at") or 0)
+        self._failures = int(saved_runtime.get("consecutive_failures") or 0)
+        self._usage_ledger = (saved.get("usage_ledger") if isinstance(saved, dict) else None) or {
+            "started_at": self._clock(), "events": []}
 
     @staticmethod
     def configured() -> bool:
@@ -186,17 +215,25 @@ class OpenAIAnalyst:
     def _persist(self):
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.state_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self._budget))
+        temporary.write_text(json.dumps({**self._budget, "usage_ledger": self._usage_ledger,
+            "runtime": {"last_success_at": self._last_success, "last_response_id": self._last_response_id,
+                        "last_error": self._last_error, "last_attempt_at": self._last_attempt,
+                        "next_request_at": self._next_request_at, "consecutive_failures": self._failures}}))
         os.replace(temporary, self.state_path)
 
-    def _reserve(self):
+    def _reserve(self, reserve_for_positions=0):
         with self._lock:
+            if self._clock() < self._next_request_at:
+                raise AnalystUnavailable("OPENAI_RETRY_COOLDOWN")
             day = datetime.fromtimestamp(self._clock(), timezone.utc).date().isoformat()
             if self._budget["day"] != day:
                 self._budget = {"day": day, "requests": 0, "input_tokens": 0, "output_tokens": 0}
             if self._budget["requests"] >= self.max_requests:
                 raise AnalystUnavailable("OPENAI_DAILY_REQUEST_BUDGET_EXHAUSTED")
+            if self._budget["requests"] >= self.max_requests-reserve_for_positions:
+                raise AnalystUnavailable("OPENAI_BUDGET_RESERVED_FOR_POSITION_REVIEWS")
             self._budget["requests"] += 1
+            self._last_attempt = self._clock()
             try:
                 self._persist()
             except OSError:
@@ -219,7 +256,14 @@ class OpenAIAnalyst:
             # Provider bodies can echo sensitive request data; never log them.
             code, detail = exc.code, ""
             try:
-                provider_code = (json.loads(exc.read(16384)).get("error") or {}).get("code")
+                provider_error = json.loads(exc.read(16384)).get("error") or {}
+                provider_code = provider_error.get("code") or provider_error.get("type")
+                if code == 429 and provider_code not in {"insufficient_quota", "rate_limit_exceeded"}:
+                    message = str(provider_error.get("message") or "").lower()
+                    if any(term in message for term in ("current quota", "billing quota", "run out of credits", "credit balance")):
+                        provider_code = "insufficient_quota"
+                    elif provider_code == "rate_limit_error" or "rate limit" in message:
+                        provider_code = "rate_limit_exceeded"
                 if provider_code in {"invalid_api_key", "model_not_found", "insufficient_quota", "rate_limit_exceeded",
                                      "invalid_request_error", "unsupported_parameter", "invalid_json_schema", "context_length_exceeded"}:
                     detail = "_" + provider_code.upper()
@@ -251,17 +295,50 @@ class OpenAIAnalyst:
 
     def failure(self, code: str):
         with self._lock:
-            self._last_error = code
+            if code != "OPENAI_RETRY_COOLDOWN":
+                self._last_error = code
+            if code.startswith(("OPENAI_HTTP_", "OPENAI_TRANSPORT_ERROR")):
+                self._failures += 1
+                delay = min(3600, 60 * 2**min(self._failures-1, 6))
+                if "INSUFFICIENT_QUOTA" in code or "HTTP_401" in code:
+                    delay = 21600
+                elif code == "OPENAI_HTTP_429":
+                    delay = max(delay, 900)
+                self._next_request_at = self._clock() + delay
             self._last_proposals = []
             self._last_position_decisions = []
             self._last_entry_validation_error = None
             self._wait_reason = code
+            try:
+                self._persist()
+            except OSError:
+                pass
 
-    def analyse(self, markets: list[dict], *, as_of: str, positions: list[dict] | None = None) -> dict:
+    def usage_snapshot(self):
+        with self._lock:
+            return {"started_at": self._usage_ledger["started_at"],
+                    "events": [dict(event) for event in self._usage_ledger["events"]]}
+
+    def _record_usage(self, response):
+        # Even an incomplete/invalid model answer may be billed. Record usage
+        # before validating content, independently of whether it authorizes a trade.
+        with self._lock:
+            usage = response.get("usage") or {}
+            event = {"at": self._clock(), "model": self.model, "response_id": response.get("id"),
+                     "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens")}
+            if not event["response_id"] or not any(e.get("response_id") == event["response_id"] for e in self._usage_ledger["events"]):
+                self._usage_ledger["events"].append(event)
+                self._budget["input_tokens"] += max(0, int(usage.get("input_tokens") or 0))
+                self._budget["output_tokens"] += max(0, int(usage.get("output_tokens") or 0))
+            self._persist()
+
+    def analyse(self, markets: list[dict], *, as_of: str, positions: list[dict] | None = None, review_only=False, reserve_for_positions=0) -> dict:
+        reserved = False
+        received = False
         try:
             if not self.configured():
                 raise AnalystUnavailable("OPENAI_API_KEY_NOT_CONFIGURED")
-            if not markets:
+            if not markets and not (review_only and positions):
                 raise AnalystUnavailable("NO_FRESH_MARKET_EVIDENCE")
             context = {"environment": "IG_DEMO_ONLY", "strategy_id": STRATEGY_ID,
                        "as_of": as_of, "markets": markets}
@@ -273,14 +350,17 @@ class OpenAIAnalyst:
                 raise AnalystUnavailable("OPENAI_INPUT_BUDGET_EXCEEDED")
             context_id = hashlib.sha256(encoded.encode()).hexdigest()
             context["context_id"] = context_id
-            decision_type = DiscretionaryDecision if self.discretionary else BatchDecision
-            payload = {"model": self.model, "instructions": DISCRETIONARY_INSTRUCTIONS if self.discretionary else INSTRUCTIONS,
+            decision_type = PositionReviewDecision if review_only else DiscretionaryDecision if self.discretionary else BatchDecision
+            payload = {"model": self.model, "instructions": POSITION_REVIEW_INSTRUCTIONS if review_only else DISCRETIONARY_INSTRUCTIONS if self.discretionary else INSTRUCTIONS,
                        "input": json.dumps(context, separators=(",", ":"), allow_nan=False),
                        "store": False, "max_output_tokens": 4000,
                        "text": {"format": {"type": "json_schema", "name": "demo_market_analysis",
                                            "schema": decision_type.model_json_schema(), "strict": True}}}
-            self._reserve()
+            self._reserve(reserve_for_positions=0 if review_only else reserve_for_positions)
+            reserved = True
             response = (self._transport or self._post)(payload)
+            received = True
+            self._record_usage(response)
             try:
                 decision = decision_type.model_validate_json(self._text(response))
             except AnalystUnavailable:
@@ -292,7 +372,7 @@ class OpenAIAnalyst:
             references = {m["symbol"]: float(m["reference_price"]) for m in markets}
             seen = set()
             entry_error = None
-            for proposal in decision.proposals:
+            for proposal in getattr(decision, "proposals", []):
                 if proposal.symbol not in references or proposal.symbol in seen:
                     if not self.discretionary:
                         raise AnalystUnavailable("OPENAI_UNKNOWN_OR_DUPLICATE_SYMBOL")
@@ -314,6 +394,7 @@ class OpenAIAnalyst:
             created_at = self._clock()
             out = {**decision.model_dump(), "created_at": created_at, "model": self.model,
                    "response_id": response.get("id")}
+            out.setdefault("proposals", [])
             if entry_error:
                 out.update(proposals=[], wait_reason=entry_error)
             position_decisions = out.get("position_decisions", [])
@@ -321,32 +402,48 @@ class OpenAIAnalyst:
                 if item["action"] == "CLOSE" and (issue := close_reason_issue(item["reason"])):
                     item.update(action="HOLD", rejected_action="CLOSE", validation_error=issue)
             with self._lock:
-                usage = response.get("usage") or {}
-                self._budget["input_tokens"] += max(0, int(usage.get("input_tokens") or 0))
-                self._budget["output_tokens"] += max(0, int(usage.get("output_tokens") or 0))
-                self._persist()
                 self._last_error = None
+                self._failures = 0
+                self._next_request_at = 0
                 self._last_success = created_at
                 self._last_response_id = response.get("id")
                 self._last_proposals = out["proposals"]
                 self._last_position_decisions = position_decisions
                 self._last_entry_validation_error = entry_error
                 self._wait_reason = out["wait_reason"]
+                self._persist()
             return out
         except AnalystUnavailable as exc:
+            if reserved and not received:
+                with self._lock:
+                    # Rejected HTTP requests are unbilled. A lost network response
+                    # has unknown usage and must not silently become a zero cost.
+                    self._usage_ledger["events"].append({"at": self._clock(), "model": self.model,
+                        "billable": False if str(exc).startswith("OPENAI_HTTP_") else None,
+                        "input_tokens": None, "output_tokens": None})
             self.failure(str(exc))
             raise
         except Exception:
+            if reserved and not received:
+                with self._lock:
+                    self._usage_ledger["events"].append({"at": self._clock(), "model": self.model,
+                                                       "input_tokens": None, "output_tokens": None})
             self.failure("OPENAI_ANALYSIS_FAILED")
             raise AnalystUnavailable("OPENAI_ANALYSIS_FAILED") from None
 
     def status(self) -> dict:
         with self._lock:
             position_decisions = [dict(item) for item in self._last_position_decisions]
+            age = self._clock()-self._last_success if self._last_success is not None else None
             return {"provider": "OPENAI_RESPONSES", "configured": self.configured(), "model": self.model,
                     "last_error": self._last_error, "last_success_at": self._last_success,
                     "api_verified": self._last_success is not None,
-                    "api_available": self._last_success is not None and self._last_error is None,
+                    "api_available": age is not None and 0 <= age <= 1200 and self._last_error is None,
+                    "last_success_age_seconds": age, "last_attempt_at": self._last_attempt,
+                    "next_request_at": self._next_request_at, "consecutive_failures": self._failures,
+                    "failure_class": ("QUOTA_OR_CREDITS" if "INSUFFICIENT_QUOTA" in (self._last_error or "")
+                                      else "RATE_LIMIT" if "RATE_LIMIT" in (self._last_error or "")
+                                      else "HTTP_429_UNCLASSIFIED" if self._last_error == "OPENAI_HTTP_429" else self._last_error),
                     "last_response_id": self._last_response_id, "latest_proposals": list(self._last_proposals),
                     "latest_position_decisions": position_decisions,
                     "latest_close_decisions": [item for item in position_decisions if item["action"] == "CLOSE"],

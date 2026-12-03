@@ -21,8 +21,20 @@ The executor requires a broker confirmation to record a fill.
 Guarded entries use market orders. The model's stop and target validate entry
 geometry and do not attach an order. Models explicitly choose `HOLD` or `CLOSE`
 for owned positions using their reconciled broker quotes, available P&L and
-original rationale. The server R/profit watchdog and native amendments are
-disabled in this mode. Excursion reporting remains observational.
+original rationale. A separate position-management worker runs every five
+minutes, independently of the M15 market scanner and entry-enable switch.
+It reconciles every IG position, recovers broker-confirmed `JSCAT_` ownership,
+and labels all other positions `OBSERVE_ONLY`. It uses fresh cached candle
+evidence when available; it never starts or waits for a full market scan.
+
+Original model invalidation/target levels are enforced using the executable
+bid for a long and offer for a short. Once a position has gained its original
+stop distance (1R), a 35% giveback of the best favourable price move observed
+by this worker also triggers protection. Peaks are persisted; this is sampled
+protection, not a guaranteed or tick-level stop. These exits work when OpenAI
+is unavailable. Quotes must be undelayed, tradeable and at most 180 seconds
+old, and the condition is checked again immediately before submitting a close.
+The separate excursion tracker remains observational in this mode.
 
 Each accepted decision is bound to its exact input context and expires after five
 minutes. Unknown symbols/position aliases, malformed output, invalid closed data
@@ -32,6 +44,14 @@ The app reserves each submission durably before the external request. The same
 model decision cannot repeat after a tick, manual request or restart. A timeout is
 reconciled by the reserved broker reference, without blindly opening a duplicate.
 A pending close acknowledgement is reported as pending until verified/reconciled.
+Pending/uncertain closes block further submissions across new model responses
+and restarts. A market-closed deferral can be retried by a fresh decision or
+current protection condition. An uncertain submission is not blindly retried.
+HOLD, omitted, rejected, expired, deferred and confirmed outcomes are audited.
+The worker submits at most six closes in one cycle to preserve IG's read and
+confirmation allowance. Further exits are explicitly queued for the next fresh
+review; they are never labelled executed. This does not change entry exposure
+rules or permit an expired model decision to be replayed.
 
 ## Rollback
 
@@ -52,12 +72,53 @@ Existing broker positions and historical trade evidence are retained.
 
 At most one batch per M15 period is shared by scanners. Input remains bounded to
 300,000 characters, output to 4,000 tokens, with `store=false` and no automatic
-provider retries. API usage is charged separately from ChatGPT chat usage. These
-operating-cost controls are not trading risk caps and remain unchanged.
+provider retries. Position reviews share the same durable daily request cap;
+up to eight remaining requests are reserved for exits while owned positions
+exist. Monitoring and price protection continue after the model budget is used.
+Provider failures have a persisted cooldown: quota/credit exhaustion is kept
+distinct from transient rate limiting and unknown HTTP 429 responses.
+API availability requires a recent successful validated response, not merely
+an old response ID. API usage is charged separately from ChatGPT chat usage.
+
+## Realised profit and operating costs
+
+`GET /strategy/realised-profit` reports account cash during the trial, including
+settlements of positions carried from the previous strategy. The account scope
+is explicit and does not attribute all account cash to guarded entries.
+Every IG transaction-history page must be retrieved before a total is complete.
+Transactions are deduplicated and re-read with a two-day overlap for late charges.
+Deposits/withdrawals/transfers are excluded. Settled deal amounts, financing,
+commissions and other recognised cash charges are summed in their own currencies.
+Spread is already in broker deal amounts and is not deducted a second time.
+Unclassified transactions, missing amounts/currencies, stale/incomplete history
+or unpriced API usage suppress the estimated net total rather than assuming zero.
+
+The user authorised approximate operating costs. Defaults are USD 7.25/month for
+the existing Starter service plus its 1 GB disk, and USD 2/day for historical API
+usage whose tokens were not retained. New response usage, including incomplete
+or invalid answers, is persisted and priced at the published `gpt-5.4-mini` rates
+of USD 0.75/M input and USD 4.50/M output tokens. Cached inputs are conservatively
+priced at the input rate. HTTP rejections are unbilled; a lost network response
+has unknown cost coverage. Historical estimates and measured usage never overlap.
+Other paid services default to zero as an explicit assumption; taxes/overages
+are not included without a record. No foreign currencies are silently converted.
+
+`TRIAL_HOSTING_MONTHLY_USD`, `TRIAL_HISTORICAL_API_DAILY_USD` and
+`TRIAL_OTHER_SERVICES_DAILY_USD` override these assumptions. The report separates
+broker realised cash from `net_realised_after_estimated_costs`, and keeps
+`all_costs_verified=false` and `net_realised_after_all_verified_costs=null` until
+invoice reconciliation is available. Broker-close-only comparison metrics are
+labelled `broker_realised_before_operating_costs`, rather than net profit.
+Sources: https://render.com/pricing and
+https://developers.openai.com/api/docs/models/gpt-5.4-mini.
 
 `GET /strategy/openai-analysis` exposes cached model decisions, closes, usage and
 provider errors. `/category-portfolio/status` reports active execution policy and
 order/close errors; `/category-portfolio/positions` reports tracked confirmations.
+`GET /strategy/position-management` exposes the independent heartbeat, complete
+position counts, review errors, decision outcomes and verified close count.
+The authenticated `/assistant/performance` and `/assistant/system` responses
+also include the cash ledger and position-management report.
 `GET /strategy/entry-trial` reports new guarded fills and broker-verified cash P&L.
 The prior comparison is retained under `shadow_comparison`.
 `/mobile/sync` is a cached combined snapshot. GET status never starts an analysis

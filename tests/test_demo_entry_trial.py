@@ -101,16 +101,16 @@ def test_trial_metrics_use_only_broker_cash_in_each_currency_and_ignore_old_trad
     assert status["guarded_trial"]["cash_pnl_unavailable"] == 1
     assert status["guarded_trial"]["cash_pnl_complete"] is False
     assert status["entry_outcomes"] == {"ENTER_NOW_CONFIRMED": 4, "MODEL_WAIT": 1}
-    assert status["current_strategy"]["verified_pnl_by_currency"]["USD"]["net_realized"] == -12
+    assert status["current_strategy"]["verified_pnl_by_currency"]["USD"]["broker_realised_before_operating_costs"] == -12
     assert status["guarded_trial"]["verified_pnl_by_currency"]["USD"] == {
-        "confirmed_closes": 2, "wins": 1, "losses": 1, "breakeven": 0, "net_realized": 8,
+        "confirmed_closes": 2, "wins": 1, "losses": 1, "breakeven": 0, "broker_realised_before_operating_costs": 8,
         "win_rate_pct": 50, "avg_per_confirmed_close": 4, "max_realized_drawdown": 2,
     }
-    assert status["guarded_trial"]["verified_pnl_by_currency"]["JPY"]["net_realized"] == 4
+    assert status["guarded_trial"]["verified_pnl_by_currency"]["JPY"]["broker_realised_before_operating_costs"] == 4
     live = guarded_trial_status(
         [*rows, {**settled(7, 15), "execution_policy": GUARDED_DEMO_POLICY}],
         {"entry_trial_started_at": NOW, "guarded_trial_started_at": NOW + 7},
     )
     assert live["live_demo_trial"]["entries"] == 1
-    assert live["live_demo_trial"]["verified_pnl_by_currency"]["USD"]["net_realized"] == 15
+    assert live["live_demo_trial"]["verified_pnl_by_currency"]["USD"]["broker_realised_before_operating_costs"] == 15
     assert live["shadow_comparison"]["current_strategy"]["entries"] == 5
