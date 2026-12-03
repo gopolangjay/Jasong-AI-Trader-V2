@@ -244,6 +244,7 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
                "analysis_source": "OPENAI_ON_CLOSED_M15_H1_H4", "openai_validated": False,
                "openai_wait_reason": self._data_errors.get(symbol) or status.get("last_error") or "OPENAI_WAIT",
                "openai_analysis": {"model": status.get("model"), "response_id": decision.get("response_id"),
+                                   "analysis_reference_id": decision.get("analysis_reference_id"),
                                    "context_id": decision.get("context_id"), "reason": (selected or {}).get("reason") or status.get("wait_reason")},
                "signal_qualified": False, "evaluated_at": time.time(), "ig_tradeable": False, "ig_epic": None,
                "ig_quote_source": "NOT_REQUESTED", "spread_pass": False, "liquidity_pass": False,

@@ -1,7 +1,7 @@
 """One release identity for the engine and its broker/API gateways."""
 import os
 
-VERSION = "6.18-protected-guarded-demo-v1"
+VERSION = "6.19-book-informed-analysis-v1"
 
 
 def build_info() -> dict[str, str]:

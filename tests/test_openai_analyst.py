@@ -21,6 +21,7 @@ from regime_strategy import analyze_regime
 from test_regime_strategy import range_candles
 from test_regime_execution import DemoBroker
 from ig_demo_broker import IGDemoBroker
+from analysis_reference import REFERENCE_ID, REFERENCE_GUIDANCE
 
 NOW = pd.Timestamp("2026-10-15 11:00Z")
 
@@ -67,6 +68,44 @@ class AnalystTests(unittest.TestCase):
         result = self.analyst.analyse([self.market], as_of=NOW.isoformat())
         self.assertEqual(result["proposals"], [])
         self.assertIsNone(self.analyst.status()["last_error"])
+
+    def test_reading_guide_reaches_entries_and_position_reviews_with_shared_budget(self):
+        def guided_response(payload):
+            context = json.loads(payload["input"])
+            decision = {"context_id": context["context_id"], "position_decisions": [
+                {"position_key": "owned", "action": "HOLD", "reason": "Current structure remains supported."}
+            ] if context["open_positions"] else [], "wait_reason": "No confirmed entry."}
+            if "proposals" in payload["text"]["format"]["schema"]["properties"]:
+                decision["proposals"] = []
+            return {"id": "resp_"+str(len(context["open_positions"])), "status": "completed",
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+                "output": [{"content": [{"type": "output_text", "text": json.dumps(decision)}]}]}
+        transport = Mock(side_effect=guided_response)
+        with patch.dict(os.environ, {"OPENAI_ANALYST_MAX_REQUESTS_PER_DAY": "96"}):
+            analyst = OpenAIAnalyst(state_path=self.directory.name+"/guided.json", transport=transport,
+                clock=lambda: self.now, discretionary=True)
+        entry = analyst.analyse([self.market], as_of=NOW.isoformat())
+        review = analyst.analyse([], as_of=NOW.isoformat(), positions=[{"position_key": "owned"}], review_only=True)
+        for call, result in zip(transport.call_args_list, (entry, review)):
+            payload = call.args[0]
+            self.assertIn(REFERENCE_GUIDANCE, payload["instructions"])
+            self.assertEqual(json.loads(payload["input"])["analysis_reference_id"], REFERENCE_ID)
+            self.assertEqual(result["analysis_reference_id"], REFERENCE_ID)
+            self.assertFalse(payload["store"])
+            self.assertNotIn("tools", payload)
+        self.assertIn("ONLY position management", transport.call_args.args[0]["instructions"])
+        self.assertEqual(review["position_decisions"][0]["action"], "HOLD")
+        status = analyst.status()
+        self.assertEqual(status["request_budget"]["requests"], 2)
+        self.assertEqual(status["request_budget"]["maximum_per_day"], 96)
+        self.assertEqual(status["analysis_reference"]["id"], REFERENCE_ID)
+        self.assertEqual(status["last_response_analysis_reference_id"], REFERENCE_ID)
+        self.assertFalse(status["analysis_reference"]["validated_trading_edge"])
+        self.assertEqual(transport.call_count, 2)
+        restarted = OpenAIAnalyst(state_path=self.directory.name+"/guided.json", transport=transport,
+            clock=lambda: self.now, discretionary=True)
+        self.assertEqual(restarted.status()["last_response_analysis_reference_id"], REFERENCE_ID)
+        self.assertEqual(restarted.status()["request_budget"]["requests"], 2)
 
     def test_invalid_context_symbols_duplicates_geometry_and_schema_fail_closed(self):
         def mutate(payload, kind):
