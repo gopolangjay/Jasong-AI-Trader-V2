@@ -55,6 +55,11 @@ class RuntimeVersionTests(unittest.TestCase):
                     self.assertEqual(client.post("/assistant/write/open-qualified", json={"symbol": "EURUSD", "confirm": True}).status_code, 401)
                     self.assertEqual(client.post("/assistant/write/open-qualified", json={"symbol": "EURUSD"},
                                                 headers={"X-Jasong-Action-Key": env["JASONG_ACTIONS_API_KEY"]}).status_code, 422)
+                    self.assertEqual(client.post("/assistant/write/start-demo-trial",
+                        json={"confirm": True, "request_id": "test-trial"}).status_code, 401)
+                    self.assertEqual(client.post("/assistant/write/start-demo-trial",
+                        json={"request_id": "test-trial"},
+                        headers={"X-Jasong-Action-Key": env["JASONG_ACTIONS_API_KEY"]}).status_code, 422)
                 actions = chatgpt_actions.build_actions_openapi()
                 self.assertEqual(actions["info"]["version"], VERSION)
                 self.assertFalse(app.state.jasong_mcp_status["trade_write_tools_exposed"])

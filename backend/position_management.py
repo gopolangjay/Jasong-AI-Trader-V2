@@ -279,6 +279,9 @@ class IndependentPositionManagement:
             config={"hosting_monthly_usd": os.getenv("TRIAL_HOSTING_MONTHLY_USD", "7.25"),
                     "historical_api_daily_usd": os.getenv("TRIAL_HISTORICAL_API_DAILY_USD", "2"),
                     "other_services_daily_usd": os.getenv("TRIAL_OTHER_SERVICES_DAILY_USD", "0")})
+        if self._state.get("current_trial_id"):
+            self._profit_report.update(run_id=self._state["current_trial_id"],
+                                      scope="IG_DEMO_ACCOUNT_CASH_SINCE_FLAT_TRIAL_BASELINE")
 
     def manage_positions(self):
         if not self.discretionary or not self._management_lock.acquire(blocking=False):

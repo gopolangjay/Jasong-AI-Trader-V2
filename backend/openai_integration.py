@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import threading
 import time
+import uuid
 
 import pandas as pd
 
@@ -109,6 +110,7 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
         self.independent_position_management = False
         self._position_analysis_lock = threading.Lock()
         self._position_decision = None
+        self.trial_started_at = None
         super().__init__(**kwargs)
 
     @staticmethod
@@ -164,6 +166,7 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
                 **({"reserve_for_positions": min(8, self.analyst.max_requests//4)}
                    if self.independent_position_management and self.position_source() else {}),
                 **({"positions": [] if self.independent_position_management else self.position_source()} if self.discretionary else {}))
+            self._decision["trial_started_at"] = self.trial_started_at
         except AnalystUnavailable:
             self._decision = None
         except Exception:
@@ -273,6 +276,7 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
                         "openai_size": selected.get("size"), "model_stop_price": stop,
                         "model_target_price": target, "model_holding_minutes": selected.get("holding_minutes"),
                         "openai_priority": proposals.index(selected)+1,
+                        "trial_started_at": decision.get("trial_started_at"),
                         "smart_fast_score": 100-proposals.index(selected), "category_rank_score": 100-proposals.index(selected)})
             try:
                 market = self._resolve_execution_market(seed)
@@ -423,6 +427,29 @@ class OpenAIExecutionEngine(IndependentPositionManagement, GuardedDemoMixin, Cat
     def entry_trial_status(self):
         # The executor can hold its lock during broker or model requests.
         return self._entry_trial_report
+
+    def start_fresh_trial(self, request_id, *, resume=True):
+        from fresh_trial import start_fresh_trial
+        return start_fresh_trial(self, request_id, resume=resume)
+
+    def close_category_position(self, deal_id):
+        if not self.discretionary:
+            return super().close_category_position(deal_id)
+        with self._lock:
+            try:
+                self._reconcile()
+                row = next((item for item in self._open_positions() if item.get("deal_id") == deal_id
+                            and str(item.get("deal_reference") or "").startswith("JSCAT_")), None)
+                if row is None:
+                    return {"closed": False, "reason": "OPEN_OWNED_CATEGORY_POSITION_REQUIRED", "live_money_execution": False}
+                outcome = self._submit_managed_close(row, context_id="user-"+uuid.uuid4().hex,
+                    reason="Close because the user requested closing this DEMO position.", source="EXPLICIT_USER_REQUEST")
+                self._record_managed_decision(outcome)
+                self._persist()
+                return {"closed": outcome["outcome"] in {"CLOSED_VERIFIED", "ALREADY_CLOSED_RECONCILED"},
+                        "outcome": outcome, "result": row.get("close_result"), "live_money_execution": False}
+            except Exception as exc:
+                return {"closed": False, "reason": "CLOSE_FAILED:"+type(exc).__name__, "live_money_execution": False}
 
     def _is_active_strategy(self, candidate):
         symbol, category = candidate.get("symbol"), candidate.get("category")

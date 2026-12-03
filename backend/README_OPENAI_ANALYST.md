@@ -84,6 +84,18 @@ an old response ID. API usage is charged separately from ChatGPT chat usage.
 
 ## Realised profit and operating costs
 
+An authenticated `POST /assistant/write/start-demo-trial` with `confirm=true`,
+an idempotent `request_id`, and optional `resume` starts a new measurement window.
+Entries must first be paused. The complete broker book must be empty on two
+reads, there must be no unresolved entry submission, and a selected-account
+opening balance/currency must be available. In-flight scan/management work makes
+the operation return busy rather than racing it. A full previous-state/report
+archive is written alongside the portfolio before the atomic baseline change.
+Historical positions, journals, submission keys and daily API budgets are retained.
+Trial dates, entry-check counts, cost window and model caches start afresh.
+Older cached decisions cannot create entries in the new trial. The opening
+account snapshot is returned only by the authenticated action.
+
 `GET /strategy/realised-profit` reports account cash during the trial, including
 settlements of positions carried from the previous strategy. The account scope
 is explicit and does not attribute all account cash to guarded entries.

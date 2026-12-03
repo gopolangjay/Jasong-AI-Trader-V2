@@ -319,6 +319,16 @@ class OpenAIAnalyst:
             return {"started_at": self._usage_ledger["started_at"],
                     "events": [dict(event) for event in self._usage_ledger["events"]]}
 
+    def clear_retry_cooldown(self):
+        with self._lock:
+            self._next_request_at = 0
+            self._failures = 0
+            self._last_error = None
+            self._last_proposals = self._last_position_decisions = []
+            self._last_entry_validation_error = None
+            self._wait_reason = "AWAITING_FRESH_TRIAL_ANALYSIS"
+            self._persist()
+
     def _record_usage(self, response):
         # Even an incomplete/invalid model answer may be billed. Record usage
         # before validating content, independently of whether it authorizes a trade.
