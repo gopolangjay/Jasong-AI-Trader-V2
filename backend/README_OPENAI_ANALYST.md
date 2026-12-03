@@ -77,6 +77,8 @@ up to eight remaining requests are reserved for exits while owned positions
 exist. Monitoring and price protection continue after the model budget is used.
 Provider failures have a persisted cooldown: quota/credit exhaustion is kept
 distinct from transient rate limiting and unknown HTTP 429 responses.
+Inactive billing is retried after a 15-minute cooldown, allowing analysis to
+recover after billing is activated without restarting the service.
 API availability requires a recent successful validated response, not merely
 an old response ID. API usage is charged separately from ChatGPT chat usage.
 

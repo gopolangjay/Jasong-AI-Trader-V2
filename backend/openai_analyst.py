@@ -300,9 +300,9 @@ class OpenAIAnalyst:
             if code.startswith(("OPENAI_HTTP_", "OPENAI_TRANSPORT_ERROR")):
                 self._failures += 1
                 delay = min(3600, 60 * 2**min(self._failures-1, 6))
-                if "INSUFFICIENT_QUOTA" in code or "BILLING_" in code or "HTTP_401" in code:
+                if "INSUFFICIENT_QUOTA" in code or "BILLING_HARD_LIMIT_REACHED" in code or "HTTP_401" in code:
                     delay = 21600
-                elif code == "OPENAI_HTTP_429":
+                elif code == "OPENAI_HTTP_429" or "BILLING_NOT_ACTIVE" in code:
                     delay = max(delay, 900)
                 self._next_request_at = self._clock() + delay
             self._last_proposals = []

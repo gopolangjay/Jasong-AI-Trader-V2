@@ -281,4 +281,4 @@ def test_billing_not_active_is_not_misreported_as_a_transient_rate_limit(tmp_pat
             with pytest.raises(AnalystUnavailable, match="BILLING_NOT_ACTIVE"):
                 analyst.analyse([], as_of="now", positions=[{"position_key": "A"}], review_only=True)
         assert analyst.status()["failure_class"] == "BILLING_NOT_ACTIVE"
-        assert analyst.status()["next_request_at"] == NOW+21600
+        assert analyst.status()["next_request_at"] == NOW+900
