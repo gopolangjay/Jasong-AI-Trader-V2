@@ -249,3 +249,39 @@ def test_unconfirmed_model_break_does_not_submit_a_close_in_review_mode(tmp_path
     outcomes=engine._apply_position_decision(decision)
     assert outcomes[0]["breach_evidence"]["confirmed"]
     engine._submit_managed_close.assert_called_once()
+
+
+def test_missing_m15_is_recovered_from_exact_minutes_or_remains_unknown(tmp_path):
+    safe=bar([100,102,98,99])
+    target=bar([100,111,99,110])
+    def read(epic, *, start, end, seconds):
+        assert epic == EPIC
+        if seconds==M15:
+            return [ig_bar(START,safe)] if start<=START<end else []
+        return [ig_bar(stamp,target if stamp==START+M15+120 else safe) for stamp in range(start,end,60)]
+    layer=FixedExitReplay(RUN,str(tmp_path/"p.json"))
+    layer.refresh(RUN,START,[trade()],read,now=START+3*M15)
+    model=layer.report["trades"][0]["fixed_exit"]
+    assert model["status"]=="MODELLED_TARGET" and model["trigger_candle_source"]=="FIFTEEN_CONSECUTIVE_IG_MINUTES"
+    # Even a single missing minute leaves the interval unscored.
+    def incomplete(epic, **kwargs):
+        rows=read(epic,**kwargs)
+        return rows[:-1] if kwargs["seconds"]==60 else rows
+    other=FixedExitReplay(RUN,str(tmp_path/"other"/"p.json"))
+    other.refresh(RUN,START,[trade()],incomplete,now=START+3*M15)
+    assert other.report["outcomes"]=={"UNRESOLVED_MISSING_M15":1}
+
+
+def test_shorter_m15_window_recovers_a_truncated_full_day_without_spending_minute_points(tmp_path):
+    stamp=START+16*3600
+    p={**trade(),"opened_at":stamp+30,"last_close_submitted_at":stamp+1000}
+    calls=[]
+    def read(epic, *, start, end, seconds):
+        calls.append((start,end,seconds))
+        if start==START:
+            return []
+        return [ig_bar(stamp,bar([100,102,98,99])),ig_bar(stamp+M15,bar([100,111,99,110]))]
+    layer=FixedExitReplay(RUN,str(tmp_path/"p.json"))
+    layer.refresh(RUN,START,[p],read,now=stamp+3*M15)
+    assert layer.report["trades"][0]["fixed_exit"]["trigger_candle_source"]=="IG_M15_FOUR_HOUR_WINDOW"
+    assert calls==[(START,stamp+3*M15,M15),(stamp,stamp+3*M15,M15)]
