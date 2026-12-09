@@ -99,6 +99,38 @@ def _bar(cache, epic, stamp, step, needs):
     return bar
 
 
+def _complete_m15(cache, epic, stamp, needs):
+    # The broad IG response can end early or omit a trading interval. Query the same EPIC
+    # more narrowly before deciding that its executable price path is genuinely missing.
+    broad = _window(epic, stamp, M15)
+    narrow = (epic, M15, _bucket(stamp, 4*3600), 4*3600)
+    minutes = _window(epic, stamp, MINUTE)
+    for window, source in ((broad, "IG_M15"), (narrow, "IG_M15_FOUR_HOUR_WINDOW")):
+        quote = cache.get(_window_key(window), {}).get("bars", {}).get(str(stamp))
+        if quote is not None:
+            return quote, source
+    minute_rows = cache.get(_window_key(minutes), {}).get("bars", {})
+    parts = [minute_rows.get(str(t)) for t in range(stamp, stamp+M15, MINUTE)]
+    if all(parts):
+        bar = {}
+        for side in ("bid", "ask"):
+            values = [part[side] for part in parts]
+            bar[side] = [values[0][0], max(v[1] for v in values), min(v[2] for v in values), values[-1][3]]
+        return bar, "FIFTEEN_CONSECUTIVE_IG_MINUTES"
+    for window in (broad, narrow, minutes):
+        saved = cache.get(_window_key(window))
+        if saved is None:
+            needs.add(window)
+            break
+        error = saved.get("error")
+        if error and error not in ("IGDemoError", "IG_HTTP_404", "IG_NO_HISTORICAL_PRICES"):
+            needs.add(window)
+            break
+    else:
+        needs.update((broad, narrow, minutes))
+    return None, None
+
+
 def _audit(row, cache, needs, as_of):
     reason = row.get("model_close_reason")
     claims = _claims(reason)
@@ -113,8 +145,9 @@ def _audit(row, cache, needs, as_of):
     side = "bid" if row["direction"] == "BUY" else "ask"
     audit.update(submitted_at_utc=_iso(submitted), candle_open_utc=_iso(start), candle_close_utc=_iso(end),
                  quote_side=side, basis="LAST_COMPLETED_IG_M15_AT_CLOSE_SUBMISSION")
-    bar = _bar(cache, row["epic"], start, M15, needs)
     opened, _ = _entry_time(row)
+    bar, evidence_source = _complete_m15(cache, row["epic"], start, needs if end > opened else set())
+    audit["candle_source"] = evidence_source
     close = bar[side][3] if bar is not None else None
     for rule, level in claims:
         if end <= opened:
@@ -198,7 +231,7 @@ def _walk(row, bracket, cache, needs, as_of):
     first, edge = _bucket(opened, M15), _bucket(as_of, M15)
     info = {"entry_time_basis": timing, "entry_time_utc": _iso(opened), **bracket}
     for stamp in range(first, edge, M15):
-        bar = _bar(cache, row["epic"], stamp, M15, needs)
+        bar, source = _complete_m15(cache, row["epic"], stamp, needs)
         if bar is None:
             return {**info, "status": "UNRESOLVED_MISSING_M15", "first_missing_utc": _iso(stamp)}
         if stamp == first and not _entry_consistent(bar, row["direction"], bracket["entry"]):
@@ -207,7 +240,7 @@ def _walk(row, bracket, cache, needs, as_of):
         if not touch:
             continue
         if touch["status"].startswith("MODELLED_"):
-            return {**info, **touch}
+            return {**info, **touch, "trigger_candle_source": source}
         # Narrow a partial entry candle or a double touch without assuming which event was first.
         minute_start = max(stamp, _bucket(opened, MINUTE))
         for minute in range(minute_start, stamp + M15, MINUTE):
@@ -218,7 +251,7 @@ def _walk(row, bracket, cache, needs, as_of):
                 return {**info, "status": "UNRESOLVED_ENTRY_PRICE_OUTSIDE_IG_CANDLE", "candle_open_utc": _iso(minute)}
             precise = _touch(sub, row, bracket, minute, MINUTE, opened)
             if precise:
-                return {**info, "candle_open_utc": _iso(minute), **precise}
+                return {**info, "candle_open_utc": _iso(minute), "trigger_candle_source": "IG_MINUTE", **precise}
         if stamp >= opened:
             return {**info, "status": "UNRESOLVED_CONFLICTING_RESOLUTIONS", "candle_open_utc": _iso(stamp)}
     return {**info, "status": "AWAITING_BRACKET_TOUCH", "checked_through_utc": _iso(edge)}
@@ -283,8 +316,9 @@ class FixedExitReplay:
         os.replace(tmp, self.path)
 
     def _fetch(self, window, read_prices, now):
-        epic, step, start = window
-        end = min(start + (DAY if step == M15 else M15), _bucket(now, step))
+        epic, step, start = window[:3]
+        span = window[3] if len(window) == 4 else (DAY if step == M15 else M15)
+        end = min(start + span, _bucket(now, step))
         key = _window_key(window)
         old = self.windows.get(key, {})
         try:
@@ -299,9 +333,18 @@ class FixedExitReplay:
             self.windows[key] = {"through": end, "checked": now, "bars": saved, "conflicts": sorted(conflicts),
                                  "error": "CONFLICTING_IG_HISTORY" if conflicts else None}
         except Exception as exc:
-            reason = next((code for code in ("exceeded-account-historical-data-allowance", "exceeded-api-key-allowance",
-                                             "exceeded-account-allowance", "historical-data-unavailable")
-                           if code in str(exc).lower()), type(exc).__name__)
+            message = str(exc).lower()
+            if any(code in message for code in ("not-found", "not.found", "no-data", "no data",
+                                                 "no-prices", "historical-data-unavailable")):
+                reason = "IG_NO_HISTORICAL_PRICES"
+            elif http := re.match(r"ig demo http (\d{3}):", message):
+                reason = "IG_HTTP_" + http.group(1)
+            else:
+                reason = "BROKER_HISTORY_READ_UNAVAILABLE"
+            for allowance in ("exceeded-account-historical-data-allowance", "exceeded-api-key-allowance", "exceeded-account-allowance"):
+                if allowance in message:
+                    reason = allowance
+                    break
             self.windows[key] = {**old, "checked": now, "bars": old.get("bars", {}), "error": reason}
         try:
             self._save()
@@ -315,8 +358,9 @@ class FixedExitReplay:
             return True
         if old.get("error"):
             return now - old["checked"] >= 1800
-        _, step, start = window
-        end = min(start + (DAY if step == M15 else M15), _bucket(now, step))
+        _, step, start = window[:3]
+        span = window[3] if len(window) == 4 else (DAY if step == M15 else M15)
+        end = min(start + span, _bucket(now, step))
         return end > old["through"] or now - old["checked"] >= 21600
 
     def refresh(self, run_id, started, positions, read_prices, *, now=None):
