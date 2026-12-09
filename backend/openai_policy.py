@@ -7,6 +7,13 @@ GUARDED_DEMO_POLICY = "AI_GUARDED_DEMO"
 MINIMUM_ENTRY_REWARD_RISK = 1.5
 
 
+FIXED_EXIT_PAUSE = "FIXED_EXIT_REVIEW_ENTRIES_PAUSED"
+
+
+def fixed_exit_review_run() -> str:
+    return os.getenv("JASONG_FIXED_EXIT_REVIEW_RUN_ID", "").strip()
+
+
 def enabled() -> bool:
     return os.getenv("JASONG_ANALYSIS_MODE", "OPENAI").strip().upper() == "OPENAI"
 

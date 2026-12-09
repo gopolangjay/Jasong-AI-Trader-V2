@@ -8,6 +8,7 @@ import time
 
 from ai_demo_execution import _number, demo_only, position_key
 from demo_entry_trial import _market_symbol
+from fixed_exit_replay import verify_breach_before_close
 from openai_analyst import AnalystUnavailable, close_reason_issue
 from ig_demo_broker import IGDemoOrderRejected
 from realised_profit import realised_profit_report, transaction_id, cash_summary
@@ -207,7 +208,17 @@ class IndependentPositionManagement:
             elif action != "CLOSE" or close_reason_issue(item.get("reason")):
                 outcome["outcome"] = close_reason_issue(item.get("reason")) or "INVALID_ACTION"
             else:
-                outcome.update(self._submit_managed_close(owned[alias], context_id=context, reason=item["reason"], source="OPENAI_POSITION_REVIEW"))
+                evidence = (verify_breach_before_close(owned[alias], item["reason"], created, self.broker.fixed_exit_prices)
+                            if self.fixed_exit_replay else None)
+                if evidence is not None:
+                    outcome["breach_evidence"] = evidence
+                if evidence is not None and not evidence["confirmed"]:
+                    outcome["outcome"] = "HOLD_UNVERIFIED_IG_M15_BREACH"
+                elif not 0 <= self._now().timestamp()-created <= 300:
+                    outcome["outcome"] = "DECISION_EXPIRED_OR_INVALID"
+                else:
+                    outcome.update(self._submit_managed_close(owned[alias], context_id=context, reason=item["reason"],
+                                                              source="OPENAI_POSITION_REVIEW"))
             seen.add(alias)
             outcomes.append(outcome)
         for alias in owned.keys()-seen:
@@ -312,7 +323,7 @@ class IndependentPositionManagement:
             decision = None
             review_error = None
             try:
-                if positions:
+                if positions and (not self.fixed_exit_replay or any(p["management_authority"] == "OWNED_CATEGORY" for p in positions)):
                     decision = self.analysis_engine.review_positions(positions)
             except AnalystUnavailable as exc:
                 review_error = str(exc)
