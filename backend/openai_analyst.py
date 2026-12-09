@@ -16,7 +16,7 @@ from urllib import request as urlrequest
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from openai_policy import GUARDED_DEMO_POLICY, STRATEGY_ID
+from openai_policy import FIXED_EXIT_PAUSE, GUARDED_DEMO_POLICY, STRATEGY_ID, fixed_exit_review_run
 from analysis_reference import REFERENCE_ID, REFERENCE_GUIDANCE, reference_status
 
 RESPONSES_URL = "https://api.openai.com/v1/responses"
@@ -354,6 +354,8 @@ class OpenAIAnalyst:
             self._persist()
 
     def analyse(self, markets: list[dict], *, as_of: str, positions: list[dict] | None = None, review_only=False, reserve_for_positions=0) -> dict:
+        if self.discretionary and fixed_exit_review_run() and not review_only:
+            raise AnalystUnavailable(FIXED_EXIT_PAUSE)
         reserved = False
         received = False
         try:

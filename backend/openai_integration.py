@@ -23,6 +23,8 @@ from openai_policy import GUARDED_DEMO_POLICY, STRATEGY_ID, STRATEGY_NAME, MINIM
 from runtime_version import VERSION
 from ai_demo_execution import GuardedDemoMixin, entry_reasons as guarded_reasons, position_key
 from demo_entry_trial import guarded_trial_status
+from fixed_exit_replay import FixedExitReplay
+from openai_policy import FIXED_EXIT_PAUSE, fixed_exit_review_run
 from position_management import IndependentPositionManagement
 
 AI_ACTIVE_KEYS = (*ACTIVE_EXECUTION_KEYS, "BITCOIN")
@@ -96,6 +98,7 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
 
     def __init__(self, *, analyst=None, now_func=None, discretionary=False, **kwargs):
         self.discretionary = bool(discretionary)
+        self.entry_review_run = fixed_exit_review_run() if self.discretionary else ""
         self.position_source = lambda: []
         self._now = now_func or (lambda: pd.Timestamp.now(tz="UTC"))
         self.analyst = analyst or OpenAIAnalyst(state_path=os.getenv(
@@ -129,6 +132,8 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
         return snapshot
 
     def _ensure_analysis(self, now):
+        if self.entry_review_run:
+            return
         period = now.floor("15min").isoformat()
         if self._analysis_period == period or not self._analysis_lock.acquire(blocking=False):
             return
@@ -234,7 +239,7 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
                 self._analysis_lock.release()
         proposals = decision.get("proposals") or []
         selected = next((p for p in proposals if p["symbol"] == symbol), None)
-        status = self.analyst.status()
+        status = self.analyst_status()
         row = {**seed, "version": self.VERSION, "symbol": symbol, "market": seed["name"], "direction": "WAIT",
                "strategy_id": STRATEGY_ID, "strategy_name": STRATEGY_NAME, "strategy_definition_version": self.VERSION,
                "strategy_module_version": self.VERSION, "strategy_selection_mode": "OPENAI_ANALYST",
@@ -242,7 +247,7 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
                "openai_analysis_complete": bool(decision),
                "optimizer_complete": True, "walk_forward_complete": True, "regime": "OPENAI_ANALYSIS",
                "analysis_source": "OPENAI_ON_CLOSED_M15_H1_H4", "openai_validated": False,
-               "openai_wait_reason": self._data_errors.get(symbol) or status.get("last_error") or "OPENAI_WAIT",
+               "openai_wait_reason": FIXED_EXIT_PAUSE if self.entry_review_run else self._data_errors.get(symbol) or status.get("last_error") or "OPENAI_WAIT",
                "openai_analysis": {"model": status.get("model"), "response_id": decision.get("response_id"),
                                    "analysis_reference_id": decision.get("analysis_reference_id"),
                                    "context_id": decision.get("context_id"), "reason": (selected or {}).get("reason") or status.get("wait_reason")},
@@ -324,7 +329,11 @@ class OpenAIStrategyEngine(CategoryStrategyEngine):
                 for r in super().universe(category)]
 
     def analyst_status(self):
-        return {**self.analyst.status(), "analysis_running": self._analysis_running,
+        status = self.analyst.status()
+        if self.entry_review_run:
+            status.update(wait_reason=FIXED_EXIT_PAUSE, latest_proposals=[])
+        return {**status, "entry_scans_paused": bool(self.entry_review_run), "review_run_id": self.entry_review_run or None,
+                "analysis_running": self._analysis_running,
                 "current_period": self._analysis_period, "fresh_input_markets": len(self._frames),
                 "data_errors_by_market": dict(self._data_errors), "policy": policy_status(self.discretionary)}
 
@@ -402,6 +411,10 @@ class OpenAIExecutionEngine(IndependentPositionManagement, GuardedDemoMixin, Cat
         self.discretionary = bool(discretionary)
         self._now = now_func or (lambda: pd.Timestamp.now(tz="UTC"))
         super().__init__(**kwargs)
+        target = fixed_exit_review_run() if self.discretionary else ""
+        self.fixed_exit_replay = FixedExitReplay(target, self.state_path) if target else None
+        if self.fixed_exit_replay:
+            self.enabled = self._state["enabled"] = False
         if self.discretionary:
             self._init_position_management()
             self._state.setdefault("entry_trial_started_at", time.time())
@@ -427,9 +440,40 @@ class OpenAIExecutionEngine(IndependentPositionManagement, GuardedDemoMixin, Cat
 
     def entry_trial_status(self):
         # The executor can hold its lock during broker or model requests.
-        return self._entry_trial_report
+        return {**self._entry_trial_report, "fixed_exit_comparison": self.fixed_exit_status()}
+
+    def fixed_exit_status(self):
+        if self.fixed_exit_replay is None:
+            return {"status": "DISABLED", "entry_scans_paused": False, "live_money_execution": False}
+        actual = getattr(self, "_profit_report", {})
+        return {**self.fixed_exit_replay.report,
+                "actual_run_cash": actual if actual.get("run_id") == self.fixed_exit_replay.run_id else None}
+
+    def _fixed_exit_snapshot(self):
+        with self._lock:
+            start = self._state.get("fresh_trial_started_at")
+            positions = [dict(p) for p in self._state.get("positions", [])
+                         if start and (p.get("opened_at") or 0) >= start]
+            return self._state.get("current_trial_id"), start, positions
+
+    def start_thread(self):
+        super().start_thread()
+        if self.fixed_exit_replay:
+            self.fixed_exit_replay.start(self._fixed_exit_snapshot, self.broker.fixed_exit_prices, self._stop)
+
+    def set_enabled(self, enabled):
+        if enabled and self.fixed_exit_replay:
+            return {"enabled": False, "reason": FIXED_EXIT_PAUSE, "live_money_execution": False}
+        return super().set_enabled(enabled)
+
+    def open_qualified_symbol(self, symbol):
+        if self.fixed_exit_replay:
+            return {"opened": False, "reason": FIXED_EXIT_PAUSE, "live_money_execution": False}
+        return super().open_qualified_symbol(symbol)
 
     def start_fresh_trial(self, request_id, *, resume=True):
+        if self.fixed_exit_replay:
+            return {"started": False, "reason": FIXED_EXIT_PAUSE}
         from fresh_trial import start_fresh_trial
         return start_fresh_trial(self, request_id, resume=resume)
 
@@ -532,6 +576,8 @@ class OpenAIExecutionEngine(IndependentPositionManagement, GuardedDemoMixin, Cat
                        last_guarded_entry_check=self._state.get("last_guarded_entry_check"),
                        last_order_error=self._state.get("last_order_error"),
                        last_model_close_error=self._state.get("last_model_close_error"))
+            out["fixed_exit_review_run_id"] = self.fixed_exit_replay.run_id if self.fixed_exit_replay else None
+            out["entry_scans_paused"] = self.fixed_exit_replay is not None
             out["position_management"] = self.position_management_status()
             out["realised_profit"] = getattr(self, "_profit_report", {})
         return out

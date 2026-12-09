@@ -172,3 +172,13 @@ Tests cover both guarded and protected execution, close ownership, actual
 confirmation versus pending acknowledgement, restart/timeout recovery, provider
 redaction and budgets, strict candle handling, and live-environment rejection.
 Offline startup checks exercise guarded, protected and REGIME modes.
+
+## Fixed-exit comparison
+
+Set `JASONG_FIXED_EXIT_REVIEW_RUN_ID` to the ID of the existing fresh guarded DEMO run to pause paid entry scans and new orders on startup. A mismatched or missing persisted run stays paused and reports the mismatch. The experiment preserves the trial baseline, the 96/day API budget and the original broker protections. Removing the setting and redeploying restores the configured entry policy. The comparison cannot promote a strategy.
+
+`GET /strategy/fixed-exit-comparison` returns the latest background replay. Each row matches the original confirmed fill, size, instrument and verified IG-held stop and target against its actual exit. The worker requests exact-instrument historical IG bid/ask candles in bounded UTC windows and caches them on the existing disk. A long exits at the bid and a short at the offer. An ambiguous M15 candle is narrowed to one-minute prices. Incomplete paths, ambiguous ordering within a minute, incompatible fill prices or absent original protection stay unscored. A stop gapping past its level uses the observed opening quote as an estimate. Intrabar stops have unknown slippage.
+
+The report audits explicit numerical level-break claims against the last completed executable-side IG M15 candle at close submission. It records whether that candle closed after entry. The submitted reason and the evidence are shown independently. During the review a new model-directed close citing a price break requires a corroborating post-entry candle at decision time. Native broker protection and the existing independent protective exits continue.
+
+Only confirmed closes appear in actual deal cash. For the matched USD Bitcoin contract the simulated price P&L can be estimated from the same size and its verified USD settlement. The actual account ledger separately reports broker funding/fees and estimated OpenAI and hosting costs. Hypothetical funding, fees and slippage remain unverified, so a fixed-exit net result stays unavailable. The price-only comparison cannot establish expectancy.

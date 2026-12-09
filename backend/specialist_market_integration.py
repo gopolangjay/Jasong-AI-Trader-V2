@@ -415,6 +415,8 @@ def install_specialist_market_system(
         intelligence.position_source = portfolio.discretionary_position_context
         app.add_api_route("/strategy/entry-trial", portfolio.entry_trial_status,
                           methods=["GET"], name="ig_demo_entry_trial_status")
+        app.add_api_route("/strategy/fixed-exit-comparison", portfolio.fixed_exit_status,
+                          methods=["GET"], name="ig_demo_fixed_exit_comparison")
         app.add_api_route("/strategy/position-management", portfolio.position_management_status,
                           methods=["GET"], name="ig_demo_position_management_status")
         app.add_api_route("/strategy/realised-profit", portfolio.realised_profit_status,

@@ -114,6 +114,9 @@ class GuardedDemoMixin:
         return True
 
     def _guarded_may_open(self, row):
+        if self.fixed_exit_replay:
+            from openai_policy import FIXED_EXIT_PAUSE
+            return False, FIXED_EXIT_PAUSE
         if not demo_only(self.broker):
             return False, "IG_DEMO_REQUIRED"
         if not self._is_active_strategy(row):
@@ -195,6 +198,7 @@ class GuardedDemoMixin:
             finding["reason"] = "BROKER_PROTECTION_UNVERIFIED"
         row["native_protection"] = finding
         if finding["verified"] and not row.get("protection_failure_exit"):
+            row.setdefault("original_native_protection", dict(finding))
             row.update(protective_stop_price=finding["stop_level"], take_profit_target_price=finding["limit_level"])
             return None
         # Preserve the first failure through pending confirmation and restarts.

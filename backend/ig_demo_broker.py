@@ -16,6 +16,7 @@ import re
 
 from candle_data import IG_INTERVALS, normalized_ig_prices
 from runtime_version import build_info
+from openai_policy import FIXED_EXIT_PAUSE, fixed_exit_review_run
 
 
 class IGDemoError(RuntimeError):
@@ -54,6 +55,7 @@ class IGDemoBroker:
         self.demo = True
         self.live_money_execution = False
         self.guarded_entries_only = guarded_entries_only
+        self.replay_entries_paused = bool(guarded_entries_only and fixed_exit_review_run())
         self.api_key = os.getenv("IG_DEMO_API_KEY", "").strip()
         self.identifier = os.getenv("IG_DEMO_IDENTIFIER", "").strip()
         self.password = os.getenv("IG_DEMO_PASSWORD", "")
@@ -326,6 +328,8 @@ class IGDemoBroker:
         endpoint = "/" + path.strip("/").lower()
         closing = str((extra_headers or {}).get("_method") or "").upper() == "DELETE"
         if self.guarded_entries_only and method.upper() == "POST" and not closing:
+            if self.replay_entries_paused and endpoint in {"/positions/otc", "/workingorders/otc", "/working-orders/otc"}:
+                raise IGDemoError(FIXED_EXIT_PAUSE)
             if endpoint in {"/workingorders/otc", "/working-orders/otc"} or (
                 endpoint == "/positions/otc" and entry_preflight is None
             ):
@@ -1000,6 +1004,22 @@ class IGDemoBroker:
         raise IGDemoError(
             f"IG DEMO search results for {terms[0]} did not contain a safe matching instrument"
         )
+
+    def fixed_exit_prices(self, epic: str, *, start: int, end: int, seconds: int) -> list[dict]:
+        """Read a bounded, completed UTC window directly from the original DEMO instrument."""
+        from datetime import datetime, timezone
+        if (not self.demo or self.live_money_execution or not epic or seconds not in (60, 900)
+                or start % seconds or end % seconds or not 0 < end-start <= 96*seconds or end > time.time()):
+            raise IGDemoError("INVALID_REPLAY_PRICE_WINDOW")
+        def iso(stamp):
+            return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        response = self._request("GET", "/prices/" + urlparse.quote(epic, safe=""), version=3, query={
+            "resolution": "MINUTE_15" if seconds == 900 else "MINUTE",
+            "from": iso(start), "to": iso(end-1), "pageSize": 0})
+        prices = response.get("prices")
+        if not isinstance(prices, list) or any(not isinstance(p, dict) or not p.get("snapshotTimeUTC") for p in prices):
+            raise IGDemoError("REPLAY_UTC_PRICE_HISTORY_UNAVAILABLE")
+        return normalized_ig_prices(prices, interval=f"{seconds}s")
 
     def historical_prices_epic(
         self,
