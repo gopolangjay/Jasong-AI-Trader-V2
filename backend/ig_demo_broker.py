@@ -1218,6 +1218,9 @@ class IGDemoBroker:
                 "epic": instrument.get("epic") or clean_epic,
                 "observed_at": observed_at,
                 "update_timestamp_utc": published_at,
+                "update_time_utc": snapshot.get("updateTimeUTC"),
+                "order_size": final_size,
+                "currency": payload["currencyCode"],
                 "delay_time": self._first_number(snapshot.get("delayTime")),
             }
         if protected_order:
